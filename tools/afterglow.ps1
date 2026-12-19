@@ -125,7 +125,7 @@ function New-AfterglowPart([string]$part) {
 
 $theme = [ordered]@{
     version = 1
-    name = '잔광'
+    name = '테마 - 하이엔드'
     base = 'dark'
     backgroundOpacity = 1
     playerOpacity = 1

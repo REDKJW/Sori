@@ -5,7 +5,7 @@ $ErrorActionPreference = 'Stop'
 $source = Join-Path $PSScriptRoot '../output/windows/themes/원목과 패브릭 · 04.soritheme'
 $theme = Get-Content -LiteralPath $source -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
 if ($theme.name -ne '원목과 패브릭 · 04' -or $theme.version -ne 1) { throw 'Expected the approved Sori 04 theme.' }
-$theme.name = '원목과 패브릭 · 04 대비'
+$theme.name = '테마 - 컨템포러리'
 
 # One shared ink palette covers the wall, settings and list rows. The player
 # underlay also fills dialogs. Both textured bars keep their original opacity.

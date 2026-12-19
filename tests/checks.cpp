@@ -268,22 +268,23 @@ void afterglowContrast(const Skin& skin) {
     for(auto ink:{c.text,c.sub,c.faint,c.primary,c.accent,c.danger})
         REQUIRE((luminance(ink>>16,(ink>>8)&255,ink&255)+.05)/(peak+.05)>=4.5);
 }
+constexpr wchar_t highEndName[]=L"테마 - 하이엔드";
 void afterglowTests() {
-    const auto file=sample(L"잔광"),db=root+L"afterglow.db";
+    const auto file=sample(highEndName),db=root+L"afterglow.db";
     {
         App a;a.init();a.W=1280;a.H=720;a.worker.start(nullptr);
         REQUIRE(a.store.open(db,a.lib));
         a.go(Page::Themes);a.previewThemeFile(file);
         waitFor([&]{a.worker.process();return !a.themeBusy;});
-        REQUIRE(a.themeError.empty()&&a.candidate&&a.candidate->name==L"잔광");
+        REQUIRE(a.themeError.empty()&&a.candidate&&a.candidate->name==highEndName);
         capture(a,root+L"afterglow-preview.png",1);
         REQUIRE(a.skin->builtin()&&a.savedThemes.empty());
         a.applySelection();
-        REQUIRE(a.skin->name==L"잔광"&&a.pendingTheme.empty());
+        REQUIRE(a.skin->name==highEndName&&a.pendingTheme.empty());
     }
     App a;a.init();a.W=1280;a.H=720;
     REQUIRE(a.store.open(db,a.lib));a.restoreTheme();
-    REQUIRE(a.skin->name==L"잔광"&&a.skin->dark&&a.store.themeData(L"잔광")==readThemeFile(file));
+    REQUIRE(a.skin->name==highEndName&&a.skin->dark&&a.store.themeData(highEndName)==readThemeFile(file));
     for(auto part:{Part::Background,Part::Header,Part::Logo,Part::Empty,Part::Player,Part::Cover,Part::Play,Part::Pause})
         REQUIRE(a.skin->picture(part));
     REQUIRE(a.skin->picture(Part::Play)->pixels!=a.skin->picture(Part::Pause)->pixels);
@@ -340,7 +341,7 @@ void afterglowTests() {
     a.go(Page::Settings);views(L"settings");
     a.go(Page::Themes);views(L"themes");
     REQUIRE(a.q.current()==3&&a.q.pos==97000&&a.q.rows.size()==8&&a.prefs.volume==62);
-    pass("T22 Afterglow preview, import, stored bytes, restore, multi-page and window-size captures");
+    pass("T22 High-end theme preview, import, stored bytes, restore, multi-page and window-size captures");
 }
 void barTests() {
     Box window{0,0,100,100},top{0,0,100,20},bottom{0,80,100,20};
@@ -355,7 +356,7 @@ void barTests() {
     auto p=BarPaint(*partial,Part::Player,window,bottom).at(bottom);
     REQUIRE(h.text==0&&h.sub==0xb3d8ef&&h.accent==night.accent&&partial->headerOpacity==.71f);
     REQUIRE(p.text==0xf8f6ee&&p.sub==h.sub&&partial->colors.text==p.text);
-    auto legacy=parseTheme(readThemeFile(sample(L"잔광")));
+    auto legacy=parseTheme(readThemeFile(sample(highEndName)));
     REQUIRE(BarPaint(*legacy,Part::Header,window,top).at(top).sub==legacy->colors.sub);
     REQUIRE(BarPaint(*legacy,Part::Player,window,bottom).at(bottom).text==legacy->colors.text);
     for(auto bad:{R"({"version":1,"name":"bad","base":"light","headerOpacity":1.01})",
@@ -594,7 +595,7 @@ void uiTests() {
     REQUIRE(a.q.current()==1);
     pass("T04 fast A/B switching on WASAPI, newest request wins");
     a.go(Page::Settings);a.go(Page::Themes);
-    for(auto name:{L"보랏빛 달밤",L"잔광",L"원목과 패브릭 · 배색 예제"}) {
+    for(auto name:{L"보랏빛 달밤",highEndName,L"원목과 패브릭 · 배색 예제"}) {
         a.previewThemeFile(sample(name));
         waitFor([&]{pump();return !a.themeBusy;});
         auto pos=a.q.pos;
