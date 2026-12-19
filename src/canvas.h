@@ -34,7 +34,8 @@ struct Canvas {
     ComPtr<IDWriteFactory> writer;
     ComPtr<ID2D1RenderTarget> rt;
     ComPtr<ID2D1SolidColorBrush> brush;
-    std::map<std::tuple<int,int,int,bool>,ComPtr<IDWriteTextFormat>> fonts;
+    using Formats=std::map<std::tuple<int,int,int,bool>,ComPtr<IDWriteTextFormat>>;
+    std::map<Str,Formats,std::less<>> fonts;
     std::map<Id,ComPtr<ID2D1Bitmap>> bitmaps;
     Style skin=builtin(true);
     Theme c=night;
@@ -126,11 +127,16 @@ struct Canvas {
     }
     void clip(Box b) { rt->PushAxisAlignedClip(b.rect(),D2D1_ANTIALIAS_MODE_ALIASED); }
     void unclip(){ rt->PopAxisAlignedClip(); }
-    IDWriteTextFormat* font(int size,int weight,int align,bool wrap=false) {
-        auto& f=fonts[{size,weight,align,wrap}];
+    IDWriteTextFormat* font(int size,int weight,int align,bool wrap=false,bool title=false) {
+        // The preview and applied theme can use different families in one frame.
+        const auto name=weight==0?L"Segoe Fluent Icons":title?skin->titleFamily():skin->textFamily();
+        // Only the large title takes a numeric weight. Preserve existing bold and icon styles.
+        if(!title&&weight) weight=weight>=600?700:400;
+        auto family=fonts.find(name);
+        if(family==fonts.end()) family=fonts.try_emplace(name).first;
+        auto& f=family->second[{size,weight,align,wrap}];
         if(!f) {
-            const auto name=weight==0?L"Segoe Fluent Icons":L"Malgun Gothic";
-            check(writer->CreateTextFormat(name,nullptr,weight>=600?DWRITE_FONT_WEIGHT_BOLD:DWRITE_FONT_WEIGHT_NORMAL,
+            check(writer->CreateTextFormat(name,nullptr,weight?DWRITE_FONT_WEIGHT(weight):DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,float(size),L"ko-kr",&f),L"글꼴 오류");
             f->SetTextAlignment(align==1?DWRITE_TEXT_ALIGNMENT_CENTER:align==2?DWRITE_TEXT_ALIGNMENT_TRAILING:DWRITE_TEXT_ALIGNMENT_LEADING);
             f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -148,19 +154,30 @@ struct Canvas {
         if(!str.empty()&&b.w>0&&b.h>0)
             rt->DrawText(str.data(),UINT32(str.size()),font(size,weight,align,wrap),b.rect(),pen(col),D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
-    // Use the layout that draws the label for its input bounds as well. A short
-    // second line must not claim all the space to the right of its last glyph.
-    Box measuredText(const Str& str,Box b,int size,Color col,int weight=400,
-                     vector<Box>* lines=nullptr,int align=0) {
-        if(str.empty()||b.w<=0||b.h<=0) return {};
+    struct TitleLayout {
+        std::weak_ptr<const Skin> style;
+        Str source;
+        float width=0,height=0;
+        UINT32 length=0;
         ComPtr<IDWriteTextLayout> layout;
-        if(FAILED(writer->CreateTextLayout(str.data(),UINT32(str.size()),font(size,weight,align,lines!=nullptr),
-                                           b.w,b.h,&layout))) {
+    } cachedTitle;
+    const TitleLayout& fitTitle(const Str& str,float w,float h);
+    ComPtr<IDWriteTextLayout> layoutText(const Str& str,float w,float h,IDWriteTextFormat* format,float spacing=0);
+    Box measuredText(const Str& str,Box b,int size,Color col,int weight=400,
+                     vector<Box>* lines=nullptr,int align=0,float spacing=0) {
+        if(str.empty()||b.w<=0||b.h<=0) return {};
+        auto layout=layoutText(str,b.w,b.h,font(size,weight,align,lines!=nullptr),spacing);
+        if(!layout) {
             text(str,b,size,col,weight,align,lines!=nullptr);
             if(lines) lines->push_back(b);
             return b;
         }
-        rt->DrawTextLayout({b.x,b.y},layout.Get(),pen(col),D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        return drawMeasured(layout.Get(),UINT32(str.size()),b,col,lines);
+    }
+    // Use the layout that draws the label for its input bounds as well. A short
+    // second line must not claim all the space to the right of its last glyph.
+    Box drawMeasured(IDWriteTextLayout* layout,UINT32 length,Box b,Color col,vector<Box>* lines) {
+        rt->DrawTextLayout({b.x,b.y},layout,pen(col),D2D1_DRAW_TEXT_OPTIONS_CLIP);
         auto clipped=[&](float x,float y,float w,float h) {
             float l=max(x,b.x),top=max(y,b.y);
             return Box{l,top,max(0.f,min(b.x+b.w,x+w)-l),max(0.f,min(b.y+b.h,y+h)-top)};
@@ -171,7 +188,7 @@ struct Canvas {
         if(lines) {
             std::array<DWRITE_HIT_TEST_METRICS,16> ranges{};
             UINT32 count=0;
-            if(SUCCEEDED(layout->HitTestTextRange(0,UINT32(str.size()),b.x,b.y,
+            if(SUCCEEDED(layout->HitTestTextRange(0,length,b.x,b.y,
                                                  ranges.data(),UINT32(ranges.size()),&count))&&count) {
                 for(UINT32 i=0;i<count;++i) {
                     const auto& r=ranges[i];
@@ -182,19 +199,17 @@ struct Canvas {
         return bounds;
     }
     float height(const Str& str,float w,int size) {
-        ComPtr<IDWriteTextLayout> layout;
-        if(FAILED(writer->CreateTextLayout(str.data(),UINT32(str.size()),font(size,700,0,true),w,100000,&layout))) return 32;
+        auto layout=layoutText(str,w,100000,font(size,700,0,true));
+        if(!layout) return 32;
         DWRITE_TEXT_METRICS m{};
         layout->GetMetrics(&m);
         return ceilf(m.height);
     }
     void icon(wchar_t glyph,Box b,int size,Color col) { text(Str(1,glyph),b,size,col,0,1); }
-    void wave(float x,float y,float scale,Color col) {
-        constexpr int bars[]={9,19,29,14,23,11};
-        for(int i=0;i<6;++i) {
-            float h=bars[i]*scale;
-            fill({x+(i*5)*scale,y-h/2,2.8f*scale,h},col,1.4f*scale);
-        }
+    void mediaMark(Box b);
+    void headerLogo(Box b) {
+        if(skin->legacyLogo||!picture(Part::Logo,b,5)) mediaMark(b);
+        outline(Part::Logo,b,5);
     }
     void art(Box b,Id id,const Art& img) {
         auto r=radius(Part::Cover,b,b.w*.07f);
@@ -222,7 +237,7 @@ struct Canvas {
         poly({{x,y+s*.65f},{x+s*.25f,y+s*.66f},{x+s*.48f,y+s*.69f},{x+s*.76f,y+s*.82f},
             {x+s,y+s*.78f},{x+s,y+s*.91f},{x,y+s*.91f}},p[3]);
         if(s>120) {
-            wave(x+s*.09f,y+s*.14f,s*.004f,p[3]);
+            mediaMark({x+s*.085f,y+s*.08f,s*.12f,s*.12f});
             for(int i=0;i<3;++i) fill({x+s*.5f,y+s*(.86f+i*.036f),s*(.33f-i*.05f),1.5f},p[0]);
         }
         if(clipped) rt->PopLayer();

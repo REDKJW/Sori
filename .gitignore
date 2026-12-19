@@ -18,6 +18,7 @@
 /output/windows/themes/**
 !/output/windows/themes/테마 - 컨템포러리.soritheme
 !/output/windows/themes/테마 - 하이엔드.soritheme
+!/output/windows/themes/테마 - 모던 블랙.soritheme
 
 # Local libraries, media and credentials
 *.db

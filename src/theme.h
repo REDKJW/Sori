@@ -13,6 +13,7 @@ constexpr Theme night{0x0c222d,0x12323f,0x1b3b48,0x183541,0x1d4a50,0x284550,0xf1
 constexpr Theme day{0xf8fbfa,0xe7f2ef,0xe3efec,0xecf4f1,0xd1ede4,0xd5e2df,0x0c3039,0x426369,0x547278,
                     0x00795f,0x096856,0xffffff,0xa73517};
 constexpr wchar_t darkName[]=L"다크 모드", lightName[]=L"라이트 모드";
+constexpr wchar_t defaultFont[]=L"Malgun Gothic";
 constexpr size_t maxThemeSize=12*1024*1024;
 enum class Part {
     Background, Header, Player, Logo, Empty, Cover, Play, Pause, Previous, Next, Stop, Shuffle,
@@ -35,8 +36,31 @@ struct BarStyle {
         return t;
     }
 };
+struct TitleStyle {
+    int maxSize=0,weight=700; // Zero size keeps the width-dependent starting size.
+    float letterSpacing=0;
+    Str fontFamily;
+    bool fontMissing=false;
+};
+struct Typography {
+    TitleStyle nowTitle;
+    float nowAlbumSpacing=0,playerTitleSpacing=0;
+};
 struct Skin {
+    Typography typography;
+    bool primaryLyricsButton=false;
     Str name;
+    Str fontFamily; // Optional family as requested in the theme, never a font file.
+    Str editFamily=defaultFont; // The native Windows EDIT control uses a GDI face name.
+    bool fontMissing=false;
+    bool legacyLogo=false,legacyRecord=false;
+    const wchar_t* textFamily() const {
+        return fontFamily.empty()||fontMissing?defaultFont:fontFamily.c_str();
+    }
+    const wchar_t* titleFamily() const {
+        const auto& title=typography.nowTitle;
+        return title.fontFamily.empty()||title.fontMissing?textFamily():title.fontFamily.c_str();
+    }
     bool dark=true;
     Theme colors=night;
     BarStyle header,player;

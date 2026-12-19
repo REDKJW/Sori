@@ -2,4 +2,5 @@
 *.exe binary
 *.ico binary
 *.png binary
+*.pdf binary
 *.soritheme binary

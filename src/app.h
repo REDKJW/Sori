@@ -77,6 +77,7 @@ struct Hit {
     Id row=0;
     int drag=0;
     bool tooltip=true;
+    int settingRow=-1; // Retain tab order even when the row is outside the viewport.
 };
 struct BackgroundPress {
     float x,y;
@@ -92,6 +93,7 @@ struct App : Canvas {
     Queue& q=lib.queue;
     Prefs& prefs=lib.prefs;
     Player player;
+    Segment segment;
     enum State { Stopped,Preparing,Playing,Paused,Failure } state=Stopped;
     bool automatic=false, deviceLost=false;
     Ids failed,missing;
@@ -127,6 +129,8 @@ struct App : Canvas {
     int inFlight=0, volumeBefore=0;
     bool sessionDirty=false;
     bool modal=false,closing=false;
+    ULONGLONG displayChangeDue=0;
+    bool restoringWindow=false,interactiveMove=false;
     Str prompt;
     std::optional<NumberSetting> editingNumber;
     bool invalidNumber=false;
@@ -143,6 +147,7 @@ struct App : Canvas {
 
     ~App();
     void open(HWND window);
+    void updateEditFont();
     void theme(Style style={});
     void restoreTheme();
     void chooseTheme(int index);
@@ -174,6 +179,8 @@ struct App : Canvas {
     void pause();
     void stop();
     void toggle();
+    void markSegment();
+    void clearSegment();
     void seek(Id pos);
     void jump(int seconds);
     void advance(bool natural=false,bool skip=false);
@@ -217,7 +224,15 @@ struct App : Canvas {
     void browser();
     void lines();
     void now();
+    bool settingsPage() const {return v.page==Page::Settings||v.page==Page::Playback;}
+    float settingsTop() const {return (H<535?56.f:83.f)+(store.writable()?0:24);}
+    float settingsBottom() const {return barY-8;}
+    void layoutSettings();
+    void layoutPlayback();
+    void finishSettingsList(size_t first);
+    void revealSetting(int index);
     void settings();
+    void resetWindowSize();
     void switchMark(float x,float y,bool on);
     void controls();
     void empty(Str title,Str subtitle,Str action,Fn fn);
@@ -235,5 +250,8 @@ struct App : Canvas {
     void wheel(float amount);
     void slide(float x,float y,bool finish);
 };
+struct Display;
+void restoreDisplays(App& app,const vector<Display>& screens);
+HWND createPlayerWindow(App& app,HINSTANCE instance,const Str& database);
 vector<Str> chooseFiles(HWND hwnd,bool lyrics=false,bool multiple=true,bool theme=false);
 }

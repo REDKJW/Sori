@@ -2,6 +2,7 @@
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Data.Json.h>
 #include <wincrypt.h>
+#include <dwrite.h>
 #include <cmath>
 
 namespace sori {
@@ -29,6 +30,41 @@ const std::map<Str,BarField> barColors{
     {L"playerDanger",&BarStyle::danger},{L"playerField",&BarStyle::field}
 };
 Str stringOf(const winrt::hstring& h) {return Str(h.c_str(),h.size());}
+void readFont(const JsonObject& obj,Str& requested,bool& missing,Str* editFamily=nullptr) {
+    if(!obj.HasKey(L"fontFamily")) return;
+    auto value=obj.GetNamedValue(L"fontFamily");
+    if(value.ValueType()!=JsonValueType::String)
+        throw Error{L"fontFamily에는 Windows에 설치된 글꼴 이름을 입력하세요."};
+    auto name=trim(stringOf(value.GetString()));
+    if(name.empty()) return;
+    if(name.size()>128||name.front()==L'@'||name.find_first_of(L":/\\")!=Str::npos||
+       std::any_of(name.begin(),name.end(),[](wchar_t ch){return ch<32||(ch>=0x202a&&ch<=0x202e);}))
+        throw Error{L"fontFamily에 파일 경로 대신 글꼴 이름을 입력하세요."};
+    requested=name;
+    // Query local families when importing or restoring. Keep the original JSON
+    // so that a font installed later can be picked up on the next load.
+    ComPtr<IDWriteFactory> writer;
+    ComPtr<IDWriteFontCollection> families;
+    UINT32 index=0; BOOL found=FALSE;
+    missing=FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory),
+                         reinterpret_cast<IUnknown**>(writer.GetAddressOf())))||
+        FAILED(writer->GetSystemFontCollection(&families,TRUE))||
+        FAILED(families->FindFamilyName(name.c_str(),&index,&found))||!found;
+    if(missing||!editFamily) return;
+    if(name.size()<LF_FACESIZE) {
+        *editFamily=name;
+        return;
+    }
+    // Long family names need the legacy face name rather than a truncated prefix.
+    ComPtr<IDWriteFontFamily> family;
+    ComPtr<IDWriteFont> font;
+    ComPtr<IDWriteGdiInterop> gdi;
+    LOGFONTW face{}; BOOL system=FALSE;
+    if(SUCCEEDED(families->GetFontFamily(index,&family))&&
+       SUCCEEDED(family->GetFirstMatchingFont(DWRITE_FONT_WEIGHT_NORMAL,DWRITE_FONT_STRETCH_NORMAL,DWRITE_FONT_STYLE_NORMAL,&font))&&
+       SUCCEEDED(writer->GetGdiInterop(&gdi))&&SUCCEEDED(gdi->ConvertFontToLOGFONT(font.Get(),&face,&system))&&
+       face.lfFaceName[0]) *editFamily=face.lfFaceName;
+}
 void knownKeys(const JsonObject& obj,std::initializer_list<std::wstring_view> keys) {
     for(auto pair:obj) {
         auto name=stringOf(pair.Key());
@@ -41,6 +77,42 @@ float value(const JsonObject& obj,const wchar_t* key,float fallback,double high)
     auto n=obj.GetNamedNumber(key);
     if(!std::isfinite(n)||n<0||n>high) throw Error{Str(key)+L" 값이 허용 범위를 벗어났습니다."};
     return float(n);
+}
+int integer(const JsonObject& obj,const wchar_t* key,int fallback,int low,int high) {
+    if(!obj.HasKey(key)) return fallback;
+    double n=obj.GetNamedNumber(key);
+    if(!std::isfinite(n)||n<low||n>high||n!=std::floor(n))
+        throw Error{Str(key)+L" 값은 "+to_wstring(low)+L"~"+to_wstring(high)+L" 사이의 정수로 지정하세요."};
+    return int(n);
+}
+void readTypography(Skin& skin,const JsonObject& root) {
+    if(root.HasKey(L"lyricsButtonStyle")) {
+        auto mode=root.GetNamedString(L"lyricsButtonStyle");
+        if(mode!=L"default"&&mode!=L"primary")
+            throw Error{L"lyricsButtonStyle에는 default 또는 primary를 지정하세요."};
+        skin.primaryLyricsButton=mode==L"primary";
+    }
+    if(!root.HasKey(L"typography")) return;
+    auto obj=root.GetNamedObject(L"typography");
+    knownKeys(obj,{L"nowTitle",L"nowAlbum",L"playerTitle"});
+    auto& type=skin.typography;
+    if(obj.HasKey(L"nowTitle")) {
+        auto settings=obj.GetNamedObject(L"nowTitle");
+        knownKeys(settings,{L"maxSize",L"letterSpacing",L"fontFamily",L"weight"});
+        auto& title=type.nowTitle;
+        title.maxSize=integer(settings,L"maxSize",0,18,64);
+        title.weight=integer(settings,L"weight",700,1,999);
+        title.letterSpacing=value(settings,L"letterSpacing",0,32);
+        readFont(settings,title.fontFamily,title.fontMissing);
+    }
+    auto spacing=[&](const wchar_t* key) {
+        if(!obj.HasKey(key)) return 0.f;
+        auto settings=obj.GetNamedObject(key);
+        knownKeys(settings,{L"letterSpacing"});
+        return value(settings,L"letterSpacing",0,32);
+    };
+    type.nowAlbumSpacing=spacing(L"nowAlbum");
+    type.playerTitleSpacing=spacing(L"playerTitle");
 }
 Color color(const Str& s) {
     if(s.size()!=7||s[0]!=L'#'||s.find_first_not_of(L"0123456789abcdefABCDEF",1)!=Str::npos)
@@ -64,7 +136,23 @@ size_t index(const Str& key,bool image) {
         throw Error{L"지원하지 않는 테마 요소입니다.  "+key.substr(0,40)};
     return i;
 }
-Art picture(const Str& uri,Part part) {
+// Earlier releases shipped the wave mark twice in the High-end theme.
+// Identify only those two original PNGs, including copies already saved in SQLite.
+// Names, custom replacements and the stored theme bytes remain untouched.
+bool legacyWave(const Bytes& bytes,Part part) {
+    if(!((part==Part::Logo&&bytes.size()==8687)||(part==Part::Empty&&bytes.size()==61521))) return false;
+    constexpr std::array<BYTE,32> logo{
+        0x85,0x77,0x4B,0x26,0x45,0x23,0x8B,0xF9,0x87,0xB6,0xF6,0xBB,0x17,0x51,0x32,0x3B,
+        0x58,0x31,0xE9,0x1C,0xB5,0x92,0xF2,0x24,0x33,0x5C,0x2D,0xF9,0x21,0xA0,0x14,0xE5};
+    constexpr std::array<BYTE,32> record{
+        0x5A,0x3E,0xEE,0x50,0x26,0x51,0x16,0xD4,0x77,0xEC,0xB0,0xAD,0x9D,0xA0,0xE6,0x3D,
+        0x07,0xB2,0x26,0x60,0xE9,0x56,0xED,0x91,0x70,0xC2,0x67,0x74,0x37,0xF1,0x3C,0x11};
+    std::array<BYTE,32> hash{};
+    DWORD n=DWORD(hash.size());
+    return CryptHashCertificate2(L"SHA256",0,nullptr,bytes.data(),DWORD(bytes.size()),hash.data(),&n)&&
+           hash==(part==Part::Logo?logo:record);
+}
+Art picture(const Str& uri,Part part,Skin& skin) {
     constexpr std::wstring_view png=L"data:image/png;base64,",jpeg=L"data:image/jpeg;base64,";
     size_t start=uri.starts_with(png)?png.size():uri.starts_with(jpeg)?jpeg.size():0;
     const Error invalid{L"이미지는 테마 파일에 포함된 PNG 또는 JPEG만 사용할 수 있습니다."};
@@ -77,6 +165,8 @@ Art picture(const Str& uri,Part part) {
     Bytes b(n);
     if(!CryptStringToBinaryW(raw,len,flags,b.data(),&n,nullptr,nullptr)||
        (uri.starts_with(png)?b[0]!=137:b[0]!=255)) throw invalid;
+    if(part==Part::Logo) skin.legacyLogo=legacyWave(b,part);
+    if(part==Part::Empty) skin.legacyRecord=legacyWave(b,part);
     const bool backdrop=part==Part::Background||part==Part::Header||part==Part::Player;
     auto img=decodeImage(b,backdrop?1920:part==Part::Cover?640:256);
     if(!img) throw Error{L"테마 이미지가 손상되었거나 1,600만 화소를 초과했습니다."};
@@ -104,7 +194,8 @@ Style parseTheme(const Bytes& data) {
     if(json.find(L'\0')!=Str::npos) throw Error{L"올바른 테마 파일이 아닙니다."};
     try {
         auto obj=JsonObject::Parse(json);
-        knownKeys(obj,{L"version",L"name",L"base",L"colors",L"images",L"borders",L"backgroundOpacity",L"playerOpacity",L"headerOpacity"});
+        knownKeys(obj,{L"version",L"name",L"base",L"fontFamily",L"typography",L"lyricsButtonStyle",
+                       L"colors",L"images",L"borders",L"backgroundOpacity",L"playerOpacity",L"headerOpacity"});
         if(obj.GetNamedNumber(L"version")!=1) throw Error{L"지원하는 테마 형식은 버전 1입니다."};
         auto base=stringOf(obj.GetNamedString(L"base"));
         if(base!=L"dark"&&base!=L"light") throw Error{L"base에는 dark 또는 light를 지정하세요."};
@@ -113,6 +204,8 @@ Style parseTheme(const Bytes& data) {
         if(s->name.empty()||s->name.size()>48||s->builtin()||
            std::any_of(s->name.begin(),s->name.end(),[](wchar_t ch){return ch<32||(ch>=0x202a&&ch<=0x202e);}))
             throw Error{L"기본 테마와 다른 이름을 1~48자로 지정하세요."};
+        readFont(obj,s->fontFamily,s->fontMissing,&s->editFamily);
+        readTypography(*s,obj);
         s->backgroundOpacity=value(obj,L"backgroundOpacity",s->backgroundOpacity,1);
         s->playerOpacity=value(obj,L"playerOpacity",s->playerOpacity,1);
         s->headerOpacity=value(obj,L"headerOpacity",s->playerOpacity,1);
@@ -133,7 +226,7 @@ Style parseTheme(const Bytes& data) {
         if(obj.HasKey(L"images")) {
             for(auto pair:obj.GetNamedObject(L"images")) {
                 size_t i=index(stringOf(pair.Key()),true);
-                s->pictures[i]=picture(stringOf(pair.Value().GetString()),Part(i));
+                s->pictures[i]=picture(stringOf(pair.Value().GetString()),Part(i),*s);
             }
         }
         return s;

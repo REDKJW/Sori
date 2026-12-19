@@ -1,4 +1,6 @@
 #include "app.h"
+#include "window_position.h"
+#include "shell_identity.h"
 
 namespace sori {
 namespace {
@@ -36,18 +38,13 @@ LRESULT CALLBACK inputProc(HWND h,UINT m,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR 
 }
 void setScale(App& a,UINT dpi) {
     a.scale=dpi/96.f;
-    HFONT old=a.editFont;
-    a.editFont=CreateFontW(-int(15*a.scale),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Malgun Gothic");
-    SendMessageW(a.edit,WM_SETFONT,WPARAM(a.editFont),TRUE);
-    if(old) DeleteObject(old);
+    a.updateEditFont();
     if(a.target) a.target->SetDpi(float(dpi),float(dpi));
 }
 }
 void App::open(HWND window) {
     hwnd=window;
     init();
-    store.open(dataPath(),lib);
     edit=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|ES_AUTOHSCROLL|WS_TABSTOP,
         0,0,0,0,hwnd,HMENU(101),GetModuleHandleW(nullptr),nullptr);
     SetWindowSubclass(edit,inputProc,1,DWORD_PTR(this));
@@ -91,6 +88,39 @@ void App::paint() {
     if(FAILED(rt->EndDraw())) {attach(nullptr);target.Reset();refresh();}
     EndPaint(hwnd,&ps);
 }
+void App::resetWindowSize() {
+    if(!hwnd||restoringWindow||interactiveMove) return;
+    if(IsZoomed(hwnd)||IsIconic(hwnd)) ShowWindow(hwnd,SW_RESTORE);
+    RECT live{};
+    if(!GetWindowRect(hwnd,&live)) return;
+    // Reuse the starting size without looking up the last saved size for this layout.
+    auto r=fitWindow(currentDisplays(),WindowFrame{live.left,live.top});
+    restoringWindow=true;
+    bool resized=SetWindowPos(hwnd,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,
+                              SWP_NOACTIVATE|SWP_NOZORDER)!=FALSE;
+    restoringWindow=false;
+    if(!resized) {note(L"창 크기를 조정하지 못했습니다.");return;}
+    rememberWindow(hwnd,prefs);
+    save(Store::Settings);
+    refresh();
+}
+void restoreDisplays(App& a,const Displays& screens) {
+    if(a.interactiveMove||a.restoringWindow||IsIconic(a.hwnd)||IsZoomed(a.hwnd)) return;
+    a.displayChangeDue=0;
+    RECT live{};
+    if(!GetWindowRect(a.hwnd,&live)) return;
+    auto& previous=a.prefs.windowPosition;
+    const auto key=layoutKey(screens);
+    if(previous&&previous->layout!=key) {
+        // Commit the previous arrangement before selecting a different one.
+        a.save(Store::Settings,true);
+    } else previous=windowFrame(live,key);
+    auto r=selectWindowFrame(a.store,a.prefs,screens);
+    if(EqualRect(&live,&r)) return;
+    a.restoringWindow=true;
+    SetWindowPos(a.hwnd,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOACTIVATE|SWP_NOZORDER);
+    a.restoringWindow=false;
+}
 LRESULT CALLBACK windowProc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp) {
     auto p=reinterpret_cast<App*>(GetWindowLongPtrW(hwnd,GWLP_USERDATA));
     if(m==WM_NCCREATE) {
@@ -101,19 +131,37 @@ LRESULT CALLBACK windowProc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp) {
     auto& a=*p;
     try {
         switch(m) {
-        case WM_CREATE: a.open(hwnd);return 0;
+        case WM_CREATE:
+            setWindowIcons(hwnd,GetDpiForWindow(hwnd));
+            setTaskbarIdentity(hwnd,true);
+            a.open(hwnd);return 0;
         case WM_GETMINMAXINFO: {
-            UINT dpi=GetDpiForWindow(hwnd);
-            RECT r{0,0,MulDiv(780,dpi,96),MulDiv(405,dpi,96)};
-            AdjustWindowRectExForDpi(&r,WS_OVERLAPPEDWINDOW,FALSE,0,dpi);
-            reinterpret_cast<MINMAXINFO*>(lp)->ptMinTrackSize={r.right-r.left,r.bottom-r.top};return 0;
+            auto size=minimumWindowSize(GetDpiForWindow(hwnd));
+            reinterpret_cast<MINMAXINFO*>(lp)->ptMinTrackSize={size.cx,size.cy};return 0;
         }
         case WM_DPICHANGED: {
+            setWindowIcons(hwnd,HIWORD(wp));
             setScale(a,HIWORD(wp));
+            if(a.restoringWindow) return 0;
+            if(!a.interactiveMove) a.displayChangeDue=GetTickCount64()+300;
             auto r=reinterpret_cast<RECT*>(lp);
             SetWindowPos(hwnd,nullptr,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOACTIVATE|SWP_NOZORDER);
             return 0;
         }
+        case WM_DISPLAYCHANGE:
+        case WM_SETTINGCHANGE:
+            if(m==WM_DISPLAYCHANGE||wp==SPI_SETWORKAREA) a.displayChangeDue=GetTickCount64()+300;
+            break;
+        case WM_ENTERSIZEMOVE: a.interactiveMove=true;break;
+        case WM_MOVE:
+            if(a.edit&&!a.closing&&!a.restoringWindow&&!a.interactiveMove&&!a.displayChangeDue)
+                rememberWindow(hwnd,a.prefs);
+            break;
+        case WM_EXITSIZEMOVE:
+            a.interactiveMove=false;
+            rememberWindow(hwnd,a.prefs);
+            a.save(Store::Settings,true);
+            break;
         case WM_SIZE:
             if(wp!=SIZE_MINIMIZED&&a.edit) {
                 a.remember();
@@ -154,10 +202,17 @@ LRESULT CALLBACK windowProc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp) {
             }
             return 0;
         }
-        case WM_TIMER: if(!a.closing) a.tick();return 0;
+        case WM_TIMER:
+            if(!a.closing) {
+                if(a.displayChangeDue&&GetTickCount64()>=a.displayChangeDue&&
+                   !a.interactiveMove&&!IsIconic(hwnd)&&!IsZoomed(hwnd))
+                    restoreDisplays(a,currentDisplays());
+                a.tick();
+            }
+            return 0;
         case Ready: if(!a.closing) a.worker.process();return 0;
         case WM_KEYDOWN:
-            if((lp&(1<<30))&&(wp==VK_SPACE||wp==VK_RETURN)) return 0;
+            if((lp&(1<<30))&&(wp==VK_SPACE||wp==VK_RETURN||wp=='L')) return 0;
             a.key(UINT(wp),GetKeyState(VK_SHIFT)<0,GetKeyState(VK_CONTROL)<0);return 0;
         case WM_MOUSEWHEEL: a.wheel(-GET_WHEEL_DELTA_WPARAM(wp)*.82f);return 0;
         case WM_MOUSELEAVE: a.mouseX=a.mouseY=-1;a.refresh();return 0;
@@ -174,13 +229,14 @@ LRESULT CALLBACK windowProc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp) {
         case WM_CLOSE:
             if(a.modal) {a.closeInput(false);return 0;}
             a.closing=true;
+            rememberWindow(hwnd,a.prefs);
             if(a.state==App::Playing) a.q.pos=a.player.position;
             if(!a.save(Store::Settings|Store::Session,true)&&
                 !a.confirm(L"저장하지 못했습니다. 마지막으로 저장된 데이터를 유지하고 종료할까요?",L"저장 오류")) {
                 a.closing=false;return 0;
             }
             a.player.stop(); KillTimer(hwnd,1); DestroyWindow(hwnd);return 0;
-        case WM_DESTROY: PostQuitMessage(0);return 0;
+        case WM_DESTROY: setTaskbarIdentity(hwnd,false);PostQuitMessage(0);return 0;
         }
     } catch(const Error& e) {
         if(m==WM_CREATE||m==WM_PAINT) {a.show(e.why,MB_ICONERROR);PostQuitMessage(1);return -1;}
@@ -189,21 +245,31 @@ LRESULT CALLBACK windowProc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp) {
     }
     return DefWindowProcW(hwnd,m,wp,lp);
 }
-int launch(HINSTANCE instance,int cmd) {
-    App app;
+HWND createPlayerWindow(App& app,HINSTANCE instance,const Str& database) {
     WNDCLASSEXW wc{sizeof(wc)};
     wc.style=CS_DBLCLKS;wc.lpfnWndProc=windowProc;wc.hInstance=instance;
     wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);wc.lpszClassName=windowClass;
-    wc.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(1));
+    wc.hIcon=playerIcon(instance,SM_CXICON,GetDpiForSystem());
+    wc.hIconSm=playerIcon(instance,SM_CXSMICON,GetDpiForSystem());
     RegisterClassExW(&wc);
-    RECT screen{}; SystemParametersInfoW(SPI_GETWORKAREA,0,&screen,0);
-    int dpi=GetDpiForSystem();
-    int sw=screen.right-screen.left,sh=screen.bottom-screen.top;
-    int w=min(MulDiv(1140,dpi,96),sw-24),h=min(MulDiv(752,dpi,96),sh-16);
+    // Resolve the position before creation so the first layout uses the target monitor's DPI.
+    app.store.open(database,app.lib);
+    auto r=selectWindowFrame(app.store,app.prefs,currentDisplays());
+    app.restoringWindow=true;
     HWND window=CreateWindowExW(0,windowClass,L"Sori  ·  로컬 MP3 플레이어",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,
-        screen.left+(sw-w)/2,screen.top+(sh-h)/2,w,h,nullptr,nullptr,instance,&app);
+        r.left,r.top,r.right-r.left,r.bottom-r.top,nullptr,nullptr,instance,&app);
+    RECT created{};
+    if(window&&GetWindowRect(window,&created)&&!EqualRect(&created,&r))
+        SetWindowPos(window,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOACTIVATE|SWP_NOZORDER);
+    app.restoringWindow=false;
+    return window;
+}
+int launch(HINSTANCE instance,int cmd) {
+    App app;
+    HWND window=createPlayerWindow(app,instance,dataPath());
     if(!window) return 1;
     ShowWindow(window,cmd);UpdateWindow(window);
+    refreshShellIconOnUpgrade(app.store);
     MSG msg{};
     while(GetMessageW(&msg,nullptr,0,0)>0) {TranslateMessage(&msg);DispatchMessageW(&msg);}
     return int(msg.wParam);
@@ -219,6 +285,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int cmd) {
         CloseHandle(lock);return 0;
     }
     CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE);
+    SetCurrentProcessExplicitAppUserModelID(sori::appUserModelId);
     INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_STANDARD_CLASSES};InitCommonControlsEx(&controls);
     int result=1;
     if(SUCCEEDED(MFStartup(MF_VERSION))) {

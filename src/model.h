@@ -169,11 +169,16 @@ struct Queue {
         return changed;
     }
 };
+struct WindowFrame {
+    LONG x,y,width=0,height=0;
+    Str layout;
+};
 struct Prefs {
     bool dark=true, muted=false, resume=false, paragraph=false;
     int volume=65;
     Str device;
     PlaybackOptions playback;
+    std::optional<WindowFrame> windowPosition;
 };
 struct Library {
     std::map<Id,Track> songs;
@@ -206,9 +211,14 @@ struct Event {
     unsigned generation;
     Str message;
 };
+struct Segment {
+    Id a=-1,b=-1; // Track-relative milliseconds. B is exclusive.
+    bool active() const {return a>=0&&b>a;}
+    bool contains(Id pos) const {return active()&&a<=pos&&pos<b;}
+};
 class Player {
     friend struct PlayerTest;
-    struct Request { unsigned gen; Track song; Str device; Id from; };
+    struct Request { unsigned gen; Track song; Str device; Id from; Segment segment; };
     std::thread thread;
     std::mutex mutex;
     std::condition_variable wake;
@@ -224,7 +234,7 @@ public:
     std::atomic<Id> position=0;
     Player();
     ~Player();
-    void play(const Track&,const Str&,Id);
+    void play(const Track&,const Str&,Id,Segment segment={});
     void stop();
     std::optional<Event> pop();
 };
@@ -236,8 +246,10 @@ public:
     ~Store();
     bool open(const Str& path,Library&);
     bool writable() const;
+    bool updateShellIcon(const Str& fingerprint);
     enum Part { Catalog=1, Settings=2, Session=4, Position=8, All=7 };
     bool save(const Library&,int parts);
+    std::optional<WindowFrame> windowFor(const Str& layout);
     vector<Str> themeNames(Str& active);
     Bytes themeData(const Str& name);
     bool applyTheme(const Prefs&,const Str& custom,const Bytes& data);

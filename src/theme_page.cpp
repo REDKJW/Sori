@@ -18,7 +18,7 @@ void App::restoreTheme() {
 }
 void App::leaveThemes() {
     ++themeToken;themeBusy=false;
-    candidate.reset();pendingTheme={};themeError.clear();pictures.clear();
+    candidate.reset();pendingTheme={};themeError.clear();pictures.clear();fonts.clear();
 }
 void App::chooseTheme(int index) {
     if(index<0||index>=int(savedThemes.size())+2) return;
@@ -62,7 +62,7 @@ void App::requestTheme(const Str& path,const Str& stored) {
                 if(stored.empty()&&(!loaded||store.themeData(result->name)!=bytes))
                     pendingTheme=move(bytes);
                 else pendingTheme={};
-                pictures.clear();
+                pictures.clear();fonts.clear();
             }
             focus=-1;refresh();
         });
@@ -112,8 +112,7 @@ void App::themePreview(Box b) {
         const auto top=paintBar(Part::Header,b,headerBox);
         float mid=headerBox.y+headerBox.h/2;
         Box logo{x,mid-11,23,23},title{x+32,mid-14,78,28},tab{x+120,mid-14,80,28};
-        if(!picture(Part::Logo,logo,5)) wave(x,mid,.74f,top.palette.accent);
-        outline(Part::Logo,logo,5);
+        headerLogo(logo);
         text(L"보관함",title,16,top.at(title).text,700);
         text(L"재생 중",tab,14,top.at(tab).sub);
         fill({title.x,b.y+headerBox.h-3,48,3},top.palette.accent,2);
@@ -141,7 +140,8 @@ void App::themePreview(Box b) {
         else outline(Part::Row,r,8);
         float side=min(40.f,row-12);
         art({x+8,y+(row-side)/2,side,side},i,{});
-        text(i?L"열두 시의 별":L"녹색 수평선",{x+20+side,y,w*.5f-20-side,row},14,i?c.text:c.accent,700);
+        const auto songName=i?L"열두 시의 별":skin->fontFamily.empty()?L"녹색 수평선":L"녹색 수평선 · Horizon";
+        text(songName,{x+20+side,y,w*.5f-20-side,row},14,i?c.text:c.accent,700);
         text(i?L"모래":L"여울",{x+w*.56f,y,w*.2f,row},13,c.sub);
         text(i?L"4:16":L"3:44",{x+w-68,y,52,row},13,c.sub,400,2);
         y+=row+4;remaining-=row+4;
@@ -151,7 +151,9 @@ void App::themePreview(Box b) {
     fill({b.x,y,b.w,1},lowerBar.palette.rule);
     float mid=y+bar/2;
     Box name{x,mid-21,108,22},artist{x,mid+1,108,20},time{x+w-54,mid-16,47,32};
-    text(L"녹색 수평선",name,14,lowerBar.at(name).text,700);
+    float spacing=skin->typography.playerTitleSpacing;
+    if(spacing>0) measuredText(L"NOCTURNE",name,14,lowerBar.at(name).text,700,nullptr,0,spacing);
+    else text(L"녹색 수평선",name,14,lowerBar.at(name).text,700);
     text(L"여울",artist,13,lowerBar.at(artist).sub);
     drawPlay({x+116,mid-18,36,36},false,false,lowerBar.palette);
     slider({x+172,mid-12,w-236,24},.36f,0,{},lowerBar.palette);
@@ -204,7 +206,17 @@ void App::themePage() {
     bool active=!importing&&candidate->name==skin->name;
     bool replace=importing&&std::find(savedThemes.begin(),savedThemes.end(),candidate->name)!=savedThemes.end();
     auto status=themeBusy?L"읽는 중…":active?L"사용 중":L"미리보기";
-    text(candidate->name,{right,y-1,wide-99,30},17,c.text,700);
+    float titleWidth=wide-99;
+    if(!candidate->fontFamily.empty()||!candidate->typography.nowTitle.fontFamily.empty()) {
+        float hintWidth=titleWidth*.57f;
+        titleWidth-=hintWidth;
+        const auto& title=candidate->typography.nowTitle;
+        Str hint=title.fontMissing?L"곡명 글꼴 미설치 · 공통 글꼴 사용":
+                 candidate->fontMissing?L"글꼴 미설치 · 맑은 고딕 사용":
+                 !title.fontFamily.empty()?L"곡명 글꼴  "+title.fontFamily:L"글꼴  "+candidate->fontFamily;
+        text(hint,{right+titleWidth+6,y-1,hintWidth-6,30},13,c.sub,400,2);
+    }
+    text(candidate->name,{right,y-1,titleWidth,30},17,c.text,700);
     text(status,{right+wide-98,y-1,98,30},13,c.accent,700,2);
     float previewTop=y+(tight?31:39);
     float cy=end-(tight?33.f:38.f),ch=tight?33.f:38.f;

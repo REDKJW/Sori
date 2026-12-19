@@ -46,6 +46,42 @@ void writeSettings(sqlite3* c,const Prefs& p) {
     // Older players insert a fixed number of columns into playback_options.
     execute(c,"CREATE TABLE IF NOT EXISTS playback_flags(name TEXT PRIMARY KEY,value INTEGER NOT NULL)");
     Statement(c,"INSERT OR REPLACE INTO playback_flags VALUES('stop_on_blank',?)").write(o.stopOnBlank);
+    if(p.windowPosition) {
+        execute(c,"CREATE TABLE IF NOT EXISTS window_position(id INTEGER PRIMARY KEY,x INTEGER,y INTEGER)");
+        const auto& frame=*p.windowPosition;
+        Statement(c,"INSERT OR REPLACE INTO window_position VALUES(1,?,?)").write(frame.x,frame.y);
+        if(!frame.layout.empty()) {
+            // Keep the 0.8 table intact. Each display arrangement has its own normal rectangle.
+            execute(c,"CREATE TABLE IF NOT EXISTS window_frames(layout TEXT PRIMARY KEY,x INTEGER,y INTEGER,w INTEGER,h INTEGER)");
+            Statement(c,"INSERT OR REPLACE INTO window_frames VALUES(?,?,?,?,?)").write(
+                frame.layout,frame.x,frame.y,frame.width,frame.height);
+        }
+    }
+}
+std::optional<WindowFrame> readFrame(sqlite3* db,const Str& layout) {
+    Statement exists(db,"SELECT 1 FROM sqlite_master WHERE type='table' AND name='window_frames'");
+    if(!exists.read()) return {};
+    Statement row(db,layout.empty()?"SELECT x,y,w,h,layout FROM window_frames ORDER BY rowid DESC LIMIT 1":
+                                    "SELECT x,y,w,h,layout FROM window_frames WHERE layout=?");
+    if(!layout.empty()) row.put(1,layout);
+    if(!row.read()||sqlite3_column_type(row.s,4)!=SQLITE_TEXT) return {};
+    for(int i=0;i<4;++i) {
+        if(sqlite3_column_type(row.s,i)!=SQLITE_INTEGER||row.number(i)<LONG_MIN||row.number(i)>LONG_MAX) return {};
+    }
+    if(row.number(2)<=0||row.number(2)>65535||row.number(3)<=0||row.number(3)>65535) return {};
+    return WindowFrame{LONG(row.number(0)),LONG(row.number(1)),LONG(row.number(2)),LONG(row.number(3)),row.str(4)};
+}
+std::optional<WindowFrame> loadWindowPosition(sqlite3* db) {
+    Statement exists(db,"SELECT 1 FROM sqlite_master WHERE type='table' AND name='window_position'");
+    if(!exists.read()) return {};
+    Statement row(db,"SELECT x,y FROM window_position WHERE id=1");
+    if(!row.read()) return {};
+    for(int i=0;i<2;++i) {
+        if(sqlite3_column_type(row.s,i)!=SQLITE_INTEGER||row.number(i)<LONG_MIN||row.number(i)>LONG_MAX) return {};
+    }
+    auto last=readFrame(db,{});
+    if(last&&last->x==row.number(0)&&last->y==row.number(1)) return last;
+    return WindowFrame{LONG(row.number(0)),LONG(row.number(1))};
 }
 void loadPlayback(sqlite3* db,PlaybackOptions& o) {
     Statement exists(db,"SELECT 1 FROM sqlite_master WHERE type='table' AND name='playback_options'");
@@ -115,6 +151,7 @@ void load(sqlite3* db,Library& lib) {
         if(sqlite3_column_type(prefs.s,6)==SQLITE_TEXT) p.device=prefs.str(6);
     }
     loadPlayback(db,lib.prefs.playback);
+    lib.prefs.windowPosition=loadWindowPosition(db);
     Statement session(db,"SELECT * FROM session WHERE id=1");
     if(!lib.prefs.resume||!session.read()) return;
     auto& q=lib.queue;
@@ -138,6 +175,7 @@ Str dataPath() {
 }
 struct Store::Impl {
     sqlite3* conn=nullptr;
+    bool created=false;
     ~Impl() { if(conn) sqlite3_close(conn); }
 };
 Store::Store()=default;
@@ -146,6 +184,11 @@ void Store::limitPagesForTest() {
     execute(db->conn,"PRAGMA max_page_count=1");
 }
 bool Store::writable() const { return db!=nullptr; }
+std::optional<WindowFrame> Store::windowFor(const Str& layout) {
+    if(!db||layout.empty()) return {};
+    try { return readFrame(db->conn,layout); }
+    catch(const DbError&) { return {}; }
+}
 bool Store::open(const Str& path,Library& lib) {
     db.reset();
     if(path.empty()) return false;
@@ -159,6 +202,7 @@ bool Store::open(const Str& path,Library& lib) {
         sqlite3_busy_timeout(c,750);
         execute(c,"PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY;");
         if(create) execute(c,schema);
+        temp->created=create;
         Statement version(c,"PRAGMA user_version"),quick(c,"PRAGMA quick_check"),fk(c,"PRAGMA foreign_key_check");
         if(!version.read()||version.number(0)!=1||!quick.read()||quick.str(0)!=L"ok"||fk.read()) throw DbError{};
         Library staged;
@@ -167,7 +211,23 @@ bool Store::open(const Str& path,Library& lib) {
         return true;
     } catch(...) { return false; }
 }
-// Version 1 databases need no change until the first explicit theme selection.
+bool Store::updateShellIcon(const Str& fingerprint) {
+    if(!db||fingerprint.empty()) return false;
+    auto c=db->conn;
+    try {
+        // A missing row in a pre-existing library predates icon tracking.
+        execute(c,"CREATE TABLE IF NOT EXISTS shell_icon(id INTEGER PRIMARY KEY,fingerprint TEXT NOT NULL)");
+        {
+            Statement current(c,"SELECT fingerprint FROM shell_icon WHERE id=1");
+            if(current.read()&&current.str(0)==fingerprint) return false;
+        }
+        Statement(c,"INSERT OR REPLACE INTO shell_icon VALUES(1,?)").write(fingerprint);
+        bool upgrade=!db->created;
+        db->created=false;
+        return upgrade;
+    } catch(const DbError&) { return false; }
+}
+// The theme table stays optional until the first explicit theme selection.
 vector<Str> Store::themeNames(Str& active) {
     vector<Str> names;
     active.clear();

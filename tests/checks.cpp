@@ -1,4 +1,7 @@
 #include "render.h"
+#include "window_position.h"
+#include "shell_identity.h"
+#include <shlwapi.h>
 #include <fstream>
 #include <iostream>
 #include <filesystem>
@@ -76,6 +79,33 @@ void database() {
     std::string value;std::getline(f,value);REQUIRE(value=="corrupt data for test");
     pass("T13 SQLite page quota rollback, unreadable DB preserved");
 }
+void shellIconUpgradeTests() {
+    Store store;
+    Library lib;
+    const auto fresh=root+L"icon-fresh.db",legacy=root+L"icon-legacy.db";
+    REQUIRE(!store.updateShellIcon(L"new"));
+    REQUIRE(store.open(fresh,lib));
+    REQUIRE(!store.updateShellIcon(L"new"));
+    REQUIRE(store.open(fresh,lib));
+    REQUIRE(!store.updateShellIcon(L"new"));
+    REQUIRE(store.updateShellIcon(L"changed"));
+    REQUIRE(!store.updateShellIcon(L"changed"));
+    REQUIRE(store.open(fresh,lib));
+    REQUIRE(!store.updateShellIcon(L"changed"));
+
+    REQUIRE(store.open(legacy,lib));
+    lib.prefs.volume=39;
+    REQUIRE(store.save(lib,Store::Settings));
+    REQUIRE(store.open(legacy,lib));
+    REQUIRE(store.updateShellIcon(L"new"));
+    REQUIRE(store.open(legacy,lib));
+    REQUIRE(lib.prefs.volume==39&&!store.updateShellIcon(L"new"));
+    StoreTest::full(store);
+    REQUIRE(!store.updateShellIcon(Str(200000,L'X')));
+    REQUIRE(store.open(legacy,lib));
+    REQUIRE(!store.updateShellIcon(L"new")&&lib.prefs.volume==39);
+    pass("T55 shell icon refresh only on legacy upgrade or icon change, fresh start, reopen and write failure");
+}
 void queueTests() {
     Rows list{{10,1},{11,2},{12,1}};
     Queue q;q.start(list,0);q.reserve({{4,3}});q.reserve({{5,4}});q.erase({3});
@@ -145,15 +175,17 @@ void fileTests() {
 }
 Bytes themeBytes(const std::string& s) {return Bytes(s.begin(),s.end());}
 Str sample(const Str& name) {
-    return (std::filesystem::current_path()/L"output"/L"windows"/L"themes"/(name+L".soritheme")).wstring();
+    return (std::filesystem::current_path()/L"output"/L"windows"/L"themes"/(name+L".soritheme")).make_preferred().wstring();
 }
 constexpr wchar_t contemporaryName[]=L"테마 - 컨템포러리";
+constexpr wchar_t modernName[]=L"테마 - 모던 블랙";
 void themeTests() {
     const auto darkPath=root+L"fixture-dark.soritheme",lightPath=root+L"fixture-light.soritheme";
     auto dark=readThemeFile(darkPath),light=readThemeFile(lightPath);
     auto d=parseTheme(dark),l=parseTheme(light);
     REQUIRE(d->dark&&!l->dark&&d->name==L"fixture-dark"&&l->name==L"fixture-light");
     REQUIRE(d->picture(Part::Background)&&d->picture(Part::Cover)&&l->picture(Part::Play));
+    REQUIRE(!d->legacyLogo&&!l->legacyLogo&&!d->legacyRecord&&!l->legacyRecord);
     REQUIRE(d->colors.primary==0xffc1a1&&l->colors.text==0x16383e);
     REQUIRE(d->border(Part::Search).radius==18&&l->border(Part::Play).width==1.5f);
     REQUIRE(l->border(Part::Pause).radius==10);
@@ -286,6 +318,7 @@ void afterglowTests() {
     App a;a.init();a.W=1280;a.H=720;
     REQUIRE(a.store.open(db,a.lib));a.restoreTheme();
     REQUIRE(a.skin->name==highEndName&&a.skin->dark&&a.store.themeData(highEndName)==readThemeFile(file));
+    REQUIRE(a.skin->legacyLogo&&a.skin->legacyRecord);
     for(auto part:{Part::Background,Part::Header,Part::Logo,Part::Empty,Part::Player,Part::Cover,Part::Play,Part::Pause})
         REQUIRE(a.skin->picture(part));
     REQUIRE(a.skin->picture(Part::Play)->pixels!=a.skin->picture(Part::Pause)->pixels);
@@ -428,12 +461,9 @@ void barTests() {
     capture(a,root+L"bars-now.png",1);
     capture(a,root+L"bars-now-150.png",1.5f);
     REQUIRE(a.c.text==0xfaf9f4&&a.q.pos==97000&&a.prefs.volume==62);
-    a.go(Page::Settings);
-    capture(a,root+L"contemporary-settings.png",1,1098,714);
-    a.go(Page::Playback);
-    capture(a,root+L"contemporary-playback.png",1);
-    a.back();a.back();
-    REQUIRE(a.v.page==Page::Now&&a.q.pos==97000);
+    a.go(Page::Settings);capture(a,root+L"contemporary-settings.png",1,1098,714);
+    a.go(Page::Playback);capture(a,root+L"contemporary-playback.png",1);
+    a.back();a.back();REQUIRE(a.v.page==Page::Now&&a.q.pos==97000);
     a.theme(minimal);
     REQUIRE(a.skin->player.apply(a.c).text==day.text&&a.c.primary==day.primary);
     pass("T25 mixed bar theme preview, apply, reopen, controls, two scales and isolated theme switch");
@@ -678,6 +708,195 @@ void clickTests() {
     Store s;Library lib;REQUIRE(s.open(db,lib)&&lib.prefs.playback.stopOnBlank&&!lib.prefs.dark);
     pass("T32 theme title, identical reimport, inline replacement, cancellation and persisted click setting");
 }
+void fontTests() {
+    const Str db=root+L"fonts.db";
+    const Str path=root+L"font.soritheme";
+    create(L"font.soritheme",R"({"version":1,"base":"dark","name":"Font test","fontFamily":"바탕"})");
+    const auto original=readThemeFile(path);
+    const auto example=parseTheme(original);
+    REQUIRE(example->fontFamily==L"바탕");
+    const auto missing=R"({"version":1,"name":"Missing","base":"light","fontFamily":"Sori unavailable 070","colors":{"primary":"#00559A"}})";
+    const auto trimmed=parseTheme(themeBytes(R"({"version":1,"name":"Trim","base":"dark","fontFamily":"  Arial  "})"));
+    REQUIRE(trimmed->fontFamily==L"Arial"&&!trimmed->fontMissing);
+    for(auto data:{R"({"version":1,"name":"Old","base":"dark"})",
+                   R"({"version":1,"name":"Empty","base":"light","fontFamily":"   "})"}) {
+        auto s=parseTheme(themeBytes(data));
+        REQUIRE(s->fontFamily.empty()&&!s->fontMissing&&Str(s->textFamily())==defaultFont);
+    }
+    for(auto bad:{R"({"version":1,"name":"Bad","base":"dark","fontFamily":2})",
+                  R"({"version":1,"name":"Bad","base":"dark","fontFamily":"C:\\fonts\\a.ttf"})",
+                  R"({"version":1,"name":"Bad","base":"dark","fontFamily":"https://example.invalid/x"})",
+                  R"({"version":1,"name":"Bad","base":"dark","fontFamily":"Ab\u0000cd"})"})
+        REQUIRE(rejects([&]{parseTheme(themeBytes(bad));}));
+    for(auto name:{highEndName,contemporaryName}) {
+        auto s=parseTheme(readThemeFile(sample(name)));
+        REQUIRE(s->fontFamily.empty()&&Str(s->textFamily())==defaultFont);
+    }
+    pass("T37 optional family, blanks, installed name, invalid inputs and legacy theme imports");
+
+    auto family=[](App& a,int weight=700) {
+        auto f=a.font(14,weight,0);
+        wchar_t value[160]{};
+        REQUIRE(SUCCEEDED(f->GetFontFamilyName(value,UINT32(std::size(value)))));
+        return Str(value);
+    };
+    auto editInfo=[](App& a) {
+        LOGFONTW info{};
+        auto handle=HFONT(SendMessageW(a.edit,WM_GETFONT,0,0));
+        REQUIRE(handle&&GetObjectW(handle,sizeof(info),&info)==sizeof(info));
+        return info;
+    };
+    // Batang is an optional Windows language feature. Test an installed family
+    // even on PCs without Korean supplementary fonts.
+    const Str installed=example->fontMissing?L"Arial":example->fontFamily;
+    const Str installedPath=example->fontMissing?root+L"arial.soritheme":path;
+    if(example->fontMissing) create(L"arial.soritheme",R"({"version":1,"name":"Arial","base":"dark","fontFamily":"Arial"})");
+    {
+        App a;a.init();a.W=1280;a.H=720;a.worker.start(nullptr);
+        REQUIRE(a.store.open(db,a.lib));
+        a.edit=CreateWindowExW(0,L"EDIT",L"",WS_CHILD,0,0,1,1,HWND_MESSAGE,nullptr,GetModuleHandleW(nullptr),nullptr);
+        REQUIRE(a.edit);a.updateEditFont();a.restoreTheme();
+        REQUIRE(family(a)==defaultFont&&Str(editInfo(a).lfFaceName)==defaultFont);
+        auto ready=[&]{a.worker.process();return !a.themeBusy;};
+        a.go(Page::Themes);a.previewThemeFile(installedPath);waitFor(ready);
+        REQUIRE(a.candidate&&!a.candidate->fontMissing&&a.candidate->fontFamily==installed);
+        capture(a,root+L"font-preview.png",1);
+        REQUIRE(a.fonts.at(installed).contains({14,700,0,false}));
+        REQUIRE(family(a)==defaultFont&&Str(editInfo(a).lfFaceName)==defaultFont);
+        a.chooseTheme(0);REQUIRE(a.pendingTheme.empty()&&family(a)==defaultFont);
+        a.previewThemeFile(installedPath);waitFor(ready);a.applySelection();
+        REQUIRE(family(a)==installed&&family(a,400)==installed&&family(a,0)==L"Segoe Fluent Icons");
+        REQUIRE(Str(editInfo(a).lfFaceName)==installed&&a.notice.empty());
+        REQUIRE(a.store.themeData(a.skin->name)==readThemeFile(installedPath));
+        a.scale=1.5f;a.updateEditFont();
+        REQUIRE(Str(editInfo(a).lfFaceName)==installed&&editInfo(a).lfHeight==-22);
+        capture(a,root+L"font-applied-150.png",1.5f);
+        DestroyWindow(a.edit);a.edit=nullptr;
+        pass("T38 preview isolation, cancel, applied DirectWrite, icon and real EDIT at 100/150 percent");
+    }
+    {
+        App a;a.init();a.W=1280;a.H=720;a.worker.start(nullptr);
+        REQUIRE(a.store.open(db,a.lib));a.restoreTheme();
+        REQUIRE(family(a)==installed);
+        auto& track=a.lib.songs[1];track.id=1;track.ms=180000;
+        track.title=L"달의 노래 · Nocturne";track.album=L"밤";track.artist=L"여울";
+        a.q.start({{1,1}},0);a.covers[1]={};a.state=App::Paused;a.go(Page::Now);
+        capture(a,root+L"font-now.png",1);
+        auto album=std::find_if(a.hits.begin(),a.hits.end(),[](const Hit& h){return h.label==L"앨범 열기";});
+        REQUIRE(album!=a.hits.end()&&album->box.w<30&&a.backgroundAt(album->box.x+40,album->box.y+10));
+        track.lyrics=root+L"song.lrc";a.words=parseLyrics(track.lyrics,0);a.q.pos=20000;
+        a.words.lines[1].text=L"빛을 따라 바다가 열린다. 바람이 머문 자리마다 작은 물결이 번진다.";
+        capture(a,root+L"font-lyrics.png",1);REQUIRE(!a.lyricHeights.empty());
+        auto ready=[&]{a.worker.process();return !a.themeBusy;};
+        a.go(Page::Themes);create(L"missing.soritheme",missing);
+        a.previewThemeFile(root+L"missing.soritheme");waitFor(ready);
+        REQUIRE(a.candidate&&a.candidate->fontMissing&&a.themeError.empty());
+        capture(a,root+L"font-missing.png",1,780,405);
+        REQUIRE(family(a)==installed);
+        a.applySelection();
+        REQUIRE(family(a)==defaultFont&&a.c.primary==0x00559A&&a.lyricHeights.empty()&&a.notice.empty());
+        REQUIRE(a.store.themeData(L"Missing")==themeBytes(missing));
+        a.restoreTheme();REQUIRE(a.skin->fontMissing&&family(a)==defaultFont);
+        a.chooseTheme(2);waitFor(ready);a.applySelection();REQUIRE(family(a)==installed);
+        a.previewThemeFile(sample(highEndName));waitFor(ready);a.applySelection();
+        REQUIRE(family(a)==defaultFont&&a.skin->name==highEndName);
+        a.theme(trimmed);a.theme(builtin(false));REQUIRE(family(a)==defaultFont);
+        pass("T39 restart, text hits, lyric relayout, missing font keeps palette, legacy and built-in reset");
+    }
+}
+void loopTests() {
+    App a;a.init();a.W=1280;a.H=720;a.worker.start(nullptr);
+    REQUIRE(a.store.open(root+L"loop.db",a.lib));
+    auto pump=[&]{a.worker.process();a.tick();};
+    auto control=[&](const Str& label) {
+        for(const auto& h:a.hits) if(h.label==label) return h.box;
+        throw std::runtime_error("Missing loop control");
+    };
+    auto click=[&](const Str& label) {
+        Box b=control(label);
+        float x=b.x+b.w/2,y=b.y+b.h/2;
+        a.mouse(WM_LBUTTONDOWN,x,y);a.mouse(WM_LBUTTONUP,x,y);
+        a.mouseX=a.mouseY=-1;a.hoverSince=0;
+    };
+    auto key=[&]{a.key('L',false,false);};
+    auto wraps=[&](int count) {
+        unsigned request=PlayerTest::request(a.player);
+        Id last=a.q.pos;
+        waitFor([&] {
+            pump();
+            REQUIRE(a.sounding()&&a.segment.contains(a.q.pos)&&a.player.gain==0);
+            REQUIRE(request==PlayerTest::request(a.player));
+            if(a.q.pos<last) --count;
+            last=a.q.pos;
+            return count<=0;
+        });
+    };
+    a.prefs.muted=true;
+    key();REQUIRE(a.segment.a<0&&!a.sounding());a.notice.clear();a.noticeEnd=0;
+    auto t=inspect(root+L"a.mp3");t.id=1;t.title=L"별이 머무는 시간";t.artist=L"하늘";t.album=L"밤";
+    a.lib.songs[1]=t;a.covers[1]={};
+    auto u=inspect(root+L"b.mp3");u.id=2;a.lib.songs[2]=u;a.covers[2]={};
+    a.q.start({{1,1},{2,2}},0);a.q.repeat=2;
+    a.state=App::Paused;a.q.pos=12000;a.go(Page::Now);
+    a.modal=true;key();a.modal=false;a.key('L',true,false);a.key('L',false,true);
+    REQUIRE(a.segment.a<0&&!a.sounding());
+    capture(a,root+L"loop-ready.png",1);
+    click(L"구간 반복 시작 (L)");
+    REQUIRE(a.segment.a==12000&&!a.segment.active()&&a.sounding());
+    waitFor([&]{pump();return a.state==App::Playing&&a.q.pos>=12200;});
+    capture(a,root+L"loop-mark.png",1);
+    key();
+    REQUIRE(a.segment.active()&&a.segment.b>=12200&&a.q.pos==12000);
+    wraps(3);
+    REQUIRE(a.q.current()==1&&a.q.repeat==2&&a.notice.empty());
+    Id end=a.segment.b;
+    a.pause();a.seek(12100);REQUIRE(a.segment.active()&&a.state==App::Paused);
+    a.toggle();wraps(2);
+    key();REQUIRE(a.segment.a<0&&a.sounding());
+    waitFor([&]{pump();return a.state==App::Playing&&a.q.pos>end+100;});
+    a.pause();
+    pass("T33 A-B button and L, 3 live wraps, pause, resume inside, exit at cursor, repeat-one preserved");
+
+    a.seek(0);key();a.pause();a.seek(0);key();
+    REQUIRE(a.segment.a==0&&!a.segment.active()&&!a.notice.empty());
+    a.key(VK_ESCAPE,false,false);REQUIRE(a.segment.a<0&&a.v.page==Page::Now);
+    a.notice.clear();a.noticeEnd=0;
+    key();a.pause();a.seek(40);key();
+    REQUIRE(a.segment.a==0&&a.segment.b==40);
+    wraps(4);
+    a.seek(10000);REQUIRE(a.segment.a<0&&a.sounding());
+    a.stop();REQUIRE(a.q.pos==0);
+    pass("T34 40 ms loops from zero, equal points rejected, escape, outside seek and stop");
+
+    a.seek(54250);key();a.pause();a.seek(72750);
+    capture(a,root+L"loop-measure.png",1);
+    click(L"끝점 B 지정 (L)");REQUIRE(a.segment.active()&&a.q.pos==54250&&a.sounding());
+    waitFor([&]{pump();return a.state==App::Playing&&a.q.pos>54300;});
+    capture(a,root+L"loop-active.png",1);
+    a.prefs.playback.showJumps=true;
+    a.prefs.dark=false;a.theme();
+    capture(a,root+L"loop-min.png",1,780,405);
+    auto ab=control(L"구간 반복 해제 (L)"),rail=control(L"재생 위치");
+    REQUIRE(rail.w>90&&ab.x+ab.w<=rail.x);
+    click(L"구간 반복 해제 (L)");REQUIRE(!a.segment.active()&&a.sounding());
+    a.pause();a.seek(1000);key();a.pause();a.seek(2000);key();
+    a.advance();REQUIRE(a.q.current()==2&&a.segment.a<0);
+    a.stop();key();a.pause();a.seek(130);key();
+    wraps(2);
+    a.stop();REQUIRE(a.segment.a<0&&a.q.pos==0&&a.q.repeat==2);
+    pass("T35 A-B timeline, compact jump controls, button release, next track, VBR and stop");
+
+    key();
+    waitFor([&]{return a.player.position.load()>=40;}); // No UI tick since marking A.
+    REQUIRE(a.state==App::Preparing&&a.q.pos==0);
+    key();REQUIRE(a.segment.a==0&&a.segment.b>=40);
+    a.theme(parseTheme(readThemeFile(sample(highEndName))));
+    wraps(3);
+    capture(a,root+L"loop-themed-150.png",1.5f);
+    a.pause();a.key(VK_ESCAPE,false,false);
+    REQUIRE(a.segment.a<0&&a.state==App::Paused&&a.q.current()==2);
+    pass("T36 mark B before first UI tick, 150% theme and Escape while paused");
+}
 void uiTests() {
     App a; a.init(); a.W=1280; a.H=720;
     a.worker.start(nullptr);
@@ -698,7 +917,7 @@ void uiTests() {
     REQUIRE(a.q.current()==1);
     pass("T04 fast A/B switching on WASAPI, newest request wins");
     a.go(Page::Settings);a.go(Page::Themes);
-    for(auto name:{contemporaryName,highEndName,contemporaryName}) {
+    for(auto name:{contemporaryName,highEndName,modernName}) {
         a.previewThemeFile(sample(name));
         waitFor([&]{pump();return !a.themeBusy;});
         auto pos=a.q.pos;
@@ -790,6 +1009,574 @@ void uiTests() {
     a.modal=false;a.layout();REQUIRE(a.editBox.y==box.y&&a.editBox.x==box.x);
     pass("T10 Direct2D layout at 1280x720, 100% / 150%, themes, stable search box");
 }
+Bytes testBytes(const std::filesystem::path& file) {
+    std::ifstream input(file,std::ios::binary);
+    REQUIRE(input);
+    return Bytes(std::istreambuf_iterator<char>(input),{});
+}
+void typographyTests() {
+    const auto file=sample(modernName),db=root+L"type.db";
+    auto parse=[](const std::string& props) {
+        return parseTheme(themeBytes(R"({"version":1,"base":"dark","name":"Spacing",)"+props+"}"));
+    };
+    auto legacy=parse(R"("typography":{},"lyricsButtonStyle":"default")");
+    REQUIRE(!legacy->primaryLyricsButton&&!legacy->typography.nowTitle.maxSize&&!legacy->typography.nowTitle.letterSpacing);
+    auto partial=parse(R"("typography":{"nowAlbum":{"letterSpacing":1.25}})");
+    REQUIRE(partial->typography.nowAlbumSpacing==1.25f&&!partial->typography.playerTitleSpacing&&!partial->primaryLyricsButton);
+    for(auto bad:{R"("typography":null)",R"("typography":{"title":{}})",R"("typography":{"nowAlbum":1})",
+        R"("typography":{"nowTitle":{"maxSize":17}})",R"("typography":{"nowTitle":{"maxSize":65}})",
+        R"("typography":{"nowTitle":{"maxSize":22.5}})",R"("typography":{"nowTitle":{"weight":0}})",
+        R"("typography":{"nowTitle":{"weight":1000}})",R"("typography":{"nowTitle":{"fontFamily":"bad/path"}})",
+        R"("typography":{"nowTitle":{"letterSpacing":32.1}})",R"("typography":{"nowAlbum":{"letterSpacing":-1}})",
+        R"("typography":{"playerTitle":{"letterSpacing":"4"}})",R"("typography":{"nowAlbum":{"maxSize":22}})",
+        R"("lyricsButtonStyle":false)",R"("lyricsButtonStyle":"white")"})
+        REQUIRE(rejects([&]{parse(bad);}));
+    {
+        Canvas canvas;canvas.init();
+        canvas.skin=parse(R"("typography":{"nowTitle":{"maxSize":64,"fontFamily":"Arial","weight":550}})");
+        auto& title=canvas.fitTitle(L"NOCTURNE",550,78);
+        REQUIRE(title.layout->GetFontWeight()==550&&canvas.font(15,700,0)->GetFontWeight()==700);
+        REQUIRE(Str(canvas.skin->textFamily())==defaultFont&&Str(canvas.skin->titleFamily())==L"Arial");
+        canvas.skin=parse(R"("fontFamily":"Arial","typography":{"nowTitle":{"fontFamily":"Sori-unavailable-987","maxSize":18}})");
+        REQUIRE(canvas.skin->typography.nowTitle.fontMissing&&Str(canvas.skin->titleFamily())==L"Arial");
+        REQUIRE(canvas.fitTitle(L"NOCTURNE",550,78).layout->GetFontSize()==18);
+    }
+    pass("T49 optional typography, scoped family and numeric weight, fallback, bounds and malformed settings");
+    {
+        App a;a.init();a.W=1280;a.H=720;a.worker.start(nullptr);
+        REQUIRE(a.store.open(db,a.lib));
+        auto preview=[&] {
+            a.go(Page::Themes);a.previewThemeFile(file);
+            waitFor([&]{a.worker.process();return !a.themeBusy;});
+            REQUIRE(a.candidate&&a.themeError.empty()&&a.candidate->primaryLyricsButton);
+        };
+        preview();
+        capture(a,root+L"type-preview.png",1);
+        REQUIRE(a.skin->builtin()&&!a.skin->typography.playerTitleSpacing);
+        a.back();REQUIRE(!a.candidate&&a.skin->builtin());
+        preview();a.applySelection();
+        REQUIRE(a.skin->typography.nowTitle.maxSize==48&&a.skin->primaryLyricsButton);
+        REQUIRE(a.store.themeData(a.skin->name)==readThemeFile(file));
+    }
+    App a;a.init();a.W=1280;a.H=720;
+    REQUIRE(a.store.open(db,a.lib));a.restoreTheme();
+    REQUIRE(a.skin->name==modernName&&a.skin->picture(Part::Cover)&&a.skin->picture(Part::Empty)&&a.skin->primaryLyricsButton);
+    auto active=a.skin;
+    REQUIRE(active->fontFamily==L"Noto Sans KR"&&active->typography.nowTitle.fontFamily==L"Century Gothic");
+    auto& type=active->typography;
+    REQUIRE(type.nowTitle.letterSpacing==23.75f&&type.playerTitleSpacing==4&&type.nowAlbumSpacing==3.6f);
+    auto& track=a.lib.songs[1];track.id=1;track.ms=248000;track.title=L"NOCTURNE";
+    track.album=L"Still Hours";track.artist=L"한여울";track.fav=true;
+    a.covers[1]={};a.rebuild(true);a.q.start({{1,1}},0);a.state=App::Playing;a.q.pos=97000;
+    auto action=[&](const Str& name) {
+        for(int i=int(a.hits.size())-1;i>=0;--i) if(a.hits[i].label==name) return i;
+        throw std::runtime_error("Missing typography test action");
+    };
+    auto metrics=[](IDWriteTextLayout* layout) {
+        DWRITE_TEXT_METRICS m{};REQUIRE(SUCCEEDED(layout->GetMetrics(&m)));return m;
+    };
+    auto label=[&](const Str& text,int weight,float gap) {
+        return a.layoutText(text,500,26,a.font(15,weight,0),gap);
+    };
+    auto lower=label(track.title,700,4),album=label(track.album,400,3.6f);
+    auto lowerWidth=metrics(lower.Get()).width,albumWidth=metrics(album.Get()).width;
+    REQUIRE(abs(lowerWidth-metrics(label(track.title,700,0).Get()).width-28)<.2f);
+    REQUIRE(abs(albumWidth-metrics(label(track.album,400,0).Get()).width-36)<.2f);
+    capture(a,root+L"type-library.png",1);
+    auto bar=a.hits[action(track.title)].box;
+    REQUIRE(bar.y>a.barY&&abs(bar.w-lowerWidth)<.2f&&a.which(bar.x+bar.w+4,bar.y+10)<0);
+    a.go(Page::Now);capture(a,root+L"type-now.png",1);
+    auto title=a.cachedTitle.layout;
+    auto m=metrics(title.Get());
+    auto original=a.layoutText(track.title,600,78,a.font(48,700,0,true,true));
+    REQUIRE(title->GetFontSize()==48&&m.lineCount==1&&abs(m.width-metrics(original.Get()).width-7*23.75f)<.2f);
+    auto ink=[](IDWriteTextLayout* layout) {
+        DWRITE_OVERHANG_METRICS o{};REQUIRE(SUCCEEDED(layout->GetOverhangMetrics(&o)));
+        return layout->GetMaxWidth()+o.left+o.right;
+    };
+    std::cout<<"Typography ink widths DIP (title / album / player): "<<ink(title.Get())<<" / "<<ink(album.Get())<<" / "<<ink(lower.Get())<<std::endl;
+    auto link=a.hits[action(L"앨범 열기")].box;
+    REQUIRE(abs(link.w-albumWidth)<.2f&&a.which(link.x+link.w-1,link.y+10)>=0);
+    REQUIRE(a.backgroundAt(link.x+link.w+6,link.y+10));
+    REQUIRE(!a.backgroundAt(link.x+m.width-2,297)&&a.backgroundAt(link.x+m.width+6,297));
+    REQUIRE(track.title==L"NOCTURNE"&&track.album==L"Still Hours");
+    pass("T50 preview cancel, apply, restart, exact seven-gap title, independent album and player click widths");
+    int buttonIndex=action(L"가사 파일 연결");
+    auto button=a.hits[buttonIndex].box;
+    REQUIRE(button.w==160&&button.h==36&&active->border(Part::PrimaryButton).radius==3);
+    a.mouseX=button.x+20;a.mouseY=button.y+12;
+    capture(a,root+L"type-hover.png",1);
+    a.mouseX=a.mouseY=-1;a.focus=buttonIndex;
+    capture(a,root+L"type-focus.png",1);
+    a.focus=-1;
+    auto darkPixels=[&](Str name) {
+        auto png=testBytes(root+name);
+        auto img=decodeImage(png,1280);REQUIRE(img&&img->w==1280&&img->h==720);
+        int dark=0;
+        for(UINT y=UINT(button.y)+1;y<UINT(button.y+button.h)-1;y++)
+            for(UINT x=UINT(button.x)+1;x<UINT(button.x+button.w)-1;x++)
+                if(img->pixels[4*(y*img->w+x)]<128) ++dark;
+        return dark;
+    };
+    int normal=darkPixels(L"type-now.png"),hover=darkPixels(L"type-hover.png"),focus=darkPixels(L"type-focus.png");
+    REQUIRE(normal>100&&normal<1500&&hover>normal&&focus>hover);
+    REQUIRE(a.c.primary==0xffffff&&a.c.onPrimary==0&&a.c.selected==0x303030&&a.c.accent==0xffffff);
+    auto views=[&](const Str& name) {
+        for(int i=0;i<3;i++) {
+            capture(a,root+L"type-"+name+(i==0?L".png":i==1?L"-min.png":L"-150.png"),
+                    i==2?1.5f:1.f,i==1?780:1280,i==1?405:720);
+            auto layout=a.cachedTitle.layout.Get();
+            auto bounds=metrics(layout);
+            REQUIRE(bounds.height<=78&&bounds.width<=layout->GetMaxWidth()+.1f);
+            REQUIRE(a.cachedTitle.source==track.title&&a.cachedTitle.length>0);
+            REQUIRE(a.nowContent.size()>=4&&a.nowContent[2].y+a.nowContent[2].h<=a.nowContent[3].y+.1f);
+            if(track.lyrics.empty()) REQUIRE(a.hits[action(L"가사 파일 연결")].box.y+36<=a.barY);
+            else REQUIRE(action(L"가사 파일 변경")>=0&&action(L"연결 해제")>=0);
+        }
+    };
+    views(L"english");
+    auto narrow=a.fitTitle(track.title,320,78).layout;
+    REQUIRE(narrow->GetFontSize()==48&&metrics(narrow.Get()).width<=320&&metrics(narrow.Get()).lineCount==1);
+    REQUIRE(metrics(narrow.Get()).width>metrics(original.Get()).width);
+    auto single=label(L"별",700,32),plain=label(L"별",700,0);
+    REQUIRE(metrics(single.Get()).width==metrics(plain.Get()).width);
+    auto trimmed=a.layoutText(track.album,42,26,a.font(15,400,0),32);
+    auto compact=a.layoutText(track.album,42,26,a.font(15,400,0));
+    REQUIRE(metrics(trimmed.Get()).width==metrics(compact.Get()).width);
+    track.title=L"한밤의 별";views(L"korean");
+    auto shortTitle=a.fitTitle(track.title,550,78).layout;
+    auto natural=a.layoutText(track.title,550,78,a.font(48,700,0,true,true));
+    float delta=metrics(shortTitle.Get()).width-metrics(natural.Get()).width;
+    REQUIRE(delta>0&&delta<=4*48*.15f+.1f);
+    track.title=L"한밤의 긴 노래 · NOCTURNE — Still Hours 2026 (Live) — 아주 긴 제목과 끝없는 풍경을 걸으며";
+    views(L"mixed");
+    track.lyrics=root+L"song.lrc";a.words=parseLyrics(track.lyrics,0);a.q.pos=20000;
+    views(L"lyrics-mixed");REQUIRE(a.cachedTitle.length<track.title.size());
+    track.title=L"별밤";views(L"lyrics-korean");
+    track.title=L"NOCTURNE";views(L"lyrics-english");
+    track.lyrics.clear();a.words={};
+    a.theme(legacy);capture(a,root+L"type-reset.png",1);
+    REQUIRE(a.cachedTitle.layout->GetFontSize()==32&&!a.skin->primaryLyricsButton);
+    a.theme(active);capture(a,root+L"type-restored.png",1);
+    REQUIRE(a.cachedTitle.layout->GetFontSize()==48&&a.skin->primaryLyricsButton);
+    pass("T51 contrast and focus, English, Hangul, mixed long titles, lyrics states, minimum, 150 percent and reset");
+}
+void iconTests(HWND window) {
+    for(int slot:{GCLP_HICON,GCLP_HICONSM}) {
+        ICONINFO info{};BITMAP bitmap{};
+        REQUIRE(GetIconInfo(reinterpret_cast<HICON>(GetClassLongPtrW(window,slot)),&info));
+        GetObjectW(info.hbmColor,sizeof(bitmap),&bitmap);
+        DeleteObject(info.hbmColor);DeleteObject(info.hbmMask);
+        int side=GetSystemMetrics(slot==GCLP_HICON?SM_CXICON:SM_CXSMICON);
+        REQUIRE(bitmap.bmWidth==side&&bitmap.bmHeight==side);
+    }
+    wchar_t path[MAX_PATH]{};
+    auto length=GetModuleFileNameW(nullptr,path,MAX_PATH);
+    REQUIRE(length&&length<MAX_PATH);
+    auto exe=std::filesystem::path(path).parent_path()/L"Sori.exe";
+    auto module=LoadLibraryExW(exe.c_str(),nullptr,LOAD_LIBRARY_AS_DATAFILE|LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+    REQUIRE(module);
+    auto resource=[&](WORD id,LPCWSTR type,size_t size) {
+        auto res=FindResourceW(module,MAKEINTRESOURCEW(id),type);
+        REQUIRE(res&&SizeofResource(module,res)==size);
+        auto data=static_cast<const BYTE*>(LockResource(LoadResource(module,res)));
+        REQUIRE(data);return data;
+    };
+    // ICO entries end in a file offset. A group icon directory uses a resource ID instead.
+    auto ico=testBytes(L"src/MediaPlayer.ico");
+    REQUIRE(ico.size()>=6);
+    size_t count=ico[4]+256u*ico[5];
+    REQUIRE(count==10&&ico.size()>=6+16*count);
+    // Check the entire set, including unreferenced images and other languages.
+    auto countImages=[&](LPCWSTR type) {
+        size_t total=0;
+        auto visit=[](HMODULE mod,LPCWSTR kind,LPWSTR name,LONG_PTR data)->BOOL {
+            auto language=[](HMODULE,LPCWSTR,LPCWSTR,WORD,LONG_PTR value)->BOOL {
+                ++*reinterpret_cast<size_t*>(value);
+                return TRUE;
+            };
+            return EnumResourceLanguagesW(mod,kind,name,language,data);
+        };
+        REQUIRE(EnumResourceNamesW(module,type,visit,reinterpret_cast<LONG_PTR>(&total)));
+        return total;
+    };
+    REQUIRE(countImages(RT_GROUP_ICON)==1);
+    REQUIRE(countImages(RT_ICON)==count);
+    auto group=resource(IDI_SORI,RT_GROUP_ICON,6+14*count);
+    REQUIRE(!memcmp(group,ico.data(),6));
+    for(size_t i=0;i<count;i++) {
+        auto entry=ico.data()+6+16*i;
+        auto item=group+6+14*i;
+        REQUIRE(!memcmp(entry,item,12));
+        DWORD bytes,offset;WORD id;
+        memcpy(&bytes,entry+8,4);memcpy(&offset,entry+12,4);memcpy(&id,item+12,2);
+        REQUIRE(size_t(offset)+bytes<=ico.size());
+        REQUIRE(!memcmp(resource(id,RT_ICON,bytes),ico.data()+offset,bytes));
+    }
+    FreeLibrary(module);
+    pass("T47 window icons, one Sori.exe icon group, all 10 frames equal the supplied ICO and no extra icons");
+    auto verifyWindowIcons=[&](UINT dpi) {
+        for(int slot:{ICON_BIG,ICON_SMALL}) {
+            auto handle=HICON(SendMessageW(window,WM_GETICON,slot,dpi));
+            ICONINFO info{};BITMAP bitmap{};
+            REQUIRE(handle&&GetIconInfo(handle,&info));
+            GetObjectW(info.hbmColor,sizeof(bitmap),&bitmap);
+            DeleteObject(info.hbmColor);DeleteObject(info.hbmMask);
+            int side=GetSystemMetricsForDpi(slot==ICON_BIG?SM_CXICON:SM_CXSMICON,dpi);
+            REQUIRE(bitmap.bmWidth==side&&bitmap.bmHeight==side);
+        }
+    };
+    auto actual=GetDpiForWindow(window);
+    verifyWindowIcons(actual);
+    for(auto dpi:{96u,144u,192u,actual}) {
+        setWindowIcons(window,dpi);verifyWindowIcons(dpi);
+    }
+    ComPtr<IPropertyStore> props;
+    REQUIRE(SUCCEEDED(SHGetPropertyStoreForWindow(window,IID_PPV_ARGS(&props))));
+    auto property=[&](REFPROPERTYKEY key) {
+        PROPVARIANT v{};
+        REQUIRE(SUCCEEDED(props->GetValue(key,&v))&&v.vt==VT_LPWSTR);
+        Str text=v.pwszVal;PropVariantClear(&v);return text;
+    };
+    REQUIRE(property(PKEY_AppUserModel_ID)==appUserModelId);
+    REQUIRE(property(PKEY_AppUserModel_RelaunchCommand)==L"\""+Str(path)+L"\"");
+    REQUIRE(property(PKEY_AppUserModel_RelaunchIconResource)==Str(path)+L",-"+to_wstring(IDI_SORI));
+    wchar_t name[80]{};
+    REQUIRE(SUCCEEDED(SHLoadIndirectString(property(PKEY_AppUserModel_RelaunchDisplayNameResource).c_str(),name,80,nullptr)));
+    REQUIRE(Str(name)==L"Sori");
+    HICON bigIcon=nullptr,miniIcon=nullptr;
+    REQUIRE(ExtractIconExW(exe.c_str(),-IDI_SORI,&bigIcon,&miniIcon,1)>0&&bigIcon&&miniIcon);
+    DestroyIcon(bigIcon);DestroyIcon(miniIcon);
+    pass("T52 WM_GETICON at 100/150/200 percent, taskbar identity, relaunch name, command and resource ID");
+}
+void iconRenderTests() {
+    auto check=[](const wchar_t* png,UINT x,UINT y,UINT radius) {
+        auto data=testBytes(root+png);
+        auto img=decodeImage(data,1920);
+        REQUIRE(img&&x>=radius&&x<img->w&&y<img->h);
+        auto pixel=[&](UINT column) {return img->pixels.data()+4*(y*img->w+column);};
+        auto rim=pixel(x-radius+1),paper=pixel(x-radius/2),play=pixel(x);
+        for(int i=0;i<3;i++) REQUIRE(rim[i]<32&&paper[i]>220&&play[i]<32);
+    };
+    check(L"library.png",49,32,15);
+    check(L"library.png",483,244,10);
+    check(L"loop-ready.png",271,186,26);
+    check(L"font-preview.png",514,206,11);
+    check(L"font-preview.png",64,673,17);
+    check(L"afterglow-empty.png",49,32,15);
+    check(L"afterglow-empty.png",640,354,16);
+    pass("T48 SVG outline, white interior and play mark at five UI sites and both legacy theme sites");
+}
+void windowTests() {
+    struct DpiScope {
+        DPI_AWARENESS_CONTEXT old=SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        ~DpiScope(){if(old) SetThreadDpiAwarenessContext(old);}
+    } dpiScope;
+    REQUIRE(dpiScope.old);
+    const auto db=root+L"window.db";
+    {
+        Store s;Library lib;
+        REQUIRE(s.open(db,lib)&&!lib.prefs.windowPosition);
+        lib.prefs.windowPosition=WindowFrame{-1470,0};
+        lib.prefs.volume=38;
+        REQUIRE(!lib.prefs.resume&&s.save(lib,Store::Settings));
+    }
+    {
+        Store s;Library lib;REQUIRE(s.open(db,lib));
+        auto p=lib.prefs.windowPosition;
+        REQUIRE(p&&p->x==-1470&&p->y==0&&lib.prefs.volume==38&&!lib.prefs.resume);
+    }
+    sqlite3* raw=nullptr;REQUIRE(sqlite3_open16(db.c_str(),&raw)==SQLITE_OK);
+    int rc=sqlite3_exec(raw,"UPDATE window_position SET x=4294967296,y=-1",nullptr,nullptr,nullptr);
+    REQUIRE(sqlite3_close(raw)==SQLITE_OK&&rc==SQLITE_OK);
+    {
+        Store s;Library lib;REQUIRE(s.open(db,lib));
+        REQUIRE(!lib.prefs.windowPosition&&lib.prefs.volume==38);
+    }
+    pass("T40 signed coordinates including zero, resume off and corrupt position fallback");
+
+    RECT work{-1920,-100,0,900};
+    Displays single{{work,work,96,true}};
+    auto regular=fitWindow(single,WindowFrame{-1590,7});
+    REQUIRE(regular.left==-1590&&regular.top==7&&regular.right==-310&&regular.bottom==727);
+    auto narrow=fitWindow(single,WindowFrame{-900,400});
+    REQUIRE(narrow.left==-1280&&narrow.top==180&&narrow.right==0&&narrow.bottom==900);
+    auto edge=fitWindow({{work,work,144,true}},WindowFrame{-50,880});
+    REQUIRE(edge.right==0&&edge.bottom==900&&edge.left==-1920&&edge.top==-100);
+    RECT wide{0,0,2560,1440},exactScreen{0,0,1280,720};
+    auto scaled=fitWindow({{wide,wide,144,true}},{});
+    REQUIRE(scaled.left==320&&scaled.top==180&&scaled.right==2240&&scaled.bottom==1260);
+    auto full=fitWindow({{exactScreen,exactScreen,96,true}},{});
+    REQUIRE(EqualRect(&full,&exactScreen));
+    RECT tinyScreen{30,50,630,440};
+    auto tiny=fitWindow({{tinyScreen,tinyScreen,192,true}},WindowFrame{560,290});
+    REQUIRE(EqualRect(&tiny,&tinyScreen));
+    auto screens=currentDisplays();
+    for(auto& s:screens)
+        std::cout<<"Display "<<s.area.left<<","<<s.area.top<<" .. "<<s.area.right<<","<<s.area.bottom
+                 <<" at "<<s.dpi<<" DPI"<<std::endl;
+    auto first=fitWindow(screens,{}),lost=fitWindow(screens,WindowFrame{-1000000,-1000000});
+    REQUIRE(EqualRect(&first,&lost));
+    pass("T41 negative monitor, edge clamping, DPI, small work area and disconnected screen");
+
+    // Use the production window procedure and an isolated DB. Never show a test window.
+    auto instance=GetModuleHandleW(nullptr);
+    auto close=[](HWND window) {
+        SendMessageW(window,WM_CLOSE,0,0);
+        REQUIRE(!IsWindow(window));
+        MSG msg{};PeekMessageW(&msg,nullptr,WM_QUIT,WM_QUIT,PM_REMOVE);
+    };
+    RECT workArea{};REQUIRE(SystemParametersInfoW(SPI_GETWORKAREA,0,&workArea,0));
+    auto target=fitWindow(screens,WindowFrame{workArea.left+37,workArea.top+43});
+    {
+        App a;HWND h=createPlayerWindow(a,instance,db);
+        REQUIRE(h&&!IsWindowVisible(h)&&a.store.writable()&&!a.prefs.resume);
+        iconTests(h);
+        RECT old{};REQUIRE(GetWindowRect(h,&old)&&EqualRect(&old,&first));
+        REQUIRE(SetWindowPos(h,nullptr,target.left,target.top,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE));
+        SendMessageW(h,WM_EXITSIZEMOVE,0,0);
+        Store s;Library lib;REQUIRE(s.open(db,lib));
+        auto p=lib.prefs.windowPosition;
+        REQUIRE(p&&p->x==target.left&&p->y==target.top);
+        close(h);
+    }
+    for(auto mode:{WS_MINIMIZE,WS_MAXIMIZE,0L}) {
+        App a;HWND h=createPlayerWindow(a,instance,db);
+        RECT opened{};
+        REQUIRE(h&&!IsWindowVisible(h)&&GetWindowRect(h,&opened));
+        REQUIRE(opened.left==target.left&&opened.top==target.top);
+        if(mode) {
+            // Exercise the state guards without activating a GUI on the user's desktop.
+            SetWindowLongPtrW(h,GWL_STYLE,GetWindowLongPtrW(h,GWL_STYLE)|mode);
+            REQUIRE(mode==WS_MINIMIZE?IsIconic(h):IsZoomed(h));
+            REQUIRE(SetWindowPos(h,nullptr,-32000,-32000,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE));
+        }
+        close(h);
+    }
+    pass("T42 hidden Sori move, save, close and reopen, minimized/maximized coordinates ignored");
+
+    const Display left{{-1920,0,0,1080},{-1920,0,0,1032},96,false};
+    const Display main{{0,0,1920,1080},{0,0,1920,1032},96,true};
+    const Displays dual{left,main},one{main};
+    REQUIRE(layoutKey(dual)==layoutKey({main,left})&&layoutKey(dual)!=layoutKey(one));
+    auto legacy=fitWindow(dual,WindowFrame{-400,76});
+    REQUIRE(legacy.left==-400&&legacy.right==880&&legacy.top==76&&legacy.bottom==796);
+    RECT span{-417,57,874,843};
+    auto frame=windowFrame(span,layoutKey(dual));
+    auto exact=fitWindow(dual,frame);
+    REQUIRE(EqualRect(&exact,&span));
+    auto clipped=fitWindow(one,frame);
+    REQUIRE(clipped.left==0&&clipped.top==57&&clipped.right==1291&&clipped.bottom==843);
+    auto unplug=fitWindow(one,WindowFrame{-1760,54,1250,740});
+    REQUIRE(unplug.left==335&&unplug.top==146&&unplug.right==1585&&unplug.bottom==886);
+    auto huge=fitWindow(one,WindowFrame{-900,10,2300,980});
+    REQUIRE(huge.left==0&&huge.right==1920&&huge.top==10&&huge.bottom==990);
+    const Display upper{{0,-1080,1920,0},{0,-1080,1920,-48},96,false};
+    auto stacked=fitWindow({upper,main},WindowFrame{140,-270,1160,710});
+    REQUIRE(stacked.top==-270&&stacked.bottom==440);
+    auto gap=fitWindow({upper,left},WindowFrame{200,40,900,620});
+    REQUIRE(gap.top<0&&gap.bottom<=0);
+    pass("T43 exact horizontal and vertical spans, legacy origin, gaps, unplug and minimum resizing");
+
+    const Str layoutDb=root+L"display-layouts.db";
+    {
+        App a;HWND h=createPlayerWindow(a,instance,layoutDb);REQUIRE(h);
+        a.prefs.windowPosition=frame;
+        restoreDisplays(a,one);
+        auto p=a.prefs.windowPosition;
+        REQUIRE(p&&p->layout==layoutKey(one)&&p->x==0&&p->width==1291);
+        a.prefs.windowPosition=WindowFrame{120,82,1160,710,layoutKey(one)};
+        restoreDisplays(a,dual);
+        p=a.prefs.windowPosition;
+        REQUIRE(p&&p->layout==layoutKey(dual)&&p->x==-417&&p->width==1291);
+        close(h);
+    }
+    {
+        Store s;Library lib;REQUIRE(s.open(layoutDb,lib));
+        auto alone=selectWindowFrame(s,lib.prefs,one);
+        REQUIRE(alone.left==120&&alone.top==82&&alone.right==1280&&alone.bottom==792);
+        auto together=selectWindowFrame(s,lib.prefs,dual);
+        REQUIRE(EqualRect(&together,&span));
+    }
+    pass("T44 separate single/dual geometry across disconnect, reconnect and DB reopen");
+
+    auto mainScreen=std::find_if(screens.begin(),screens.end(),[](const auto& s){return s.primary;});
+    REQUIRE(mainScreen!=screens.end());
+    const Str resetDb=root+L"reset-size.db";
+    auto saved=fitWindow(screens,WindowFrame{workArea.left+32,workArea.top+28,1140,752});
+    auto reset=fitWindow(screens,WindowFrame{saved.left,saved.top});
+    {
+        App a;HWND h=createPlayerWindow(a,instance,resetDb);
+        RECT fresh{};REQUIRE(h&&GetWindowRect(h,&fresh)&&EqualRect(&fresh,&first));
+        REQUIRE(SetWindowPos(h,nullptr,saved.left,saved.top,saved.right-saved.left,saved.bottom-saved.top,
+                             SWP_NOZORDER|SWP_NOACTIVATE));
+        close(h);
+    }
+    {
+        App a;HWND h=createPlayerWindow(a,instance,resetDb);
+        RECT before{},client{};
+        REQUIRE(h&&!IsWindowVisible(h)&&GetWindowRect(h,&before)&&EqualRect(&before,&saved));
+        a.go(Page::Settings);
+        REQUIRE(GetClientRect(h,&client));
+        capture(a,root+L"size-before.png",a.scale,client.right,client.bottom);
+        auto it=std::find_if(a.hits.begin(),a.hits.end(),[](const Hit& hit){return hit.label==L"기본 해상도로 재조정";});
+        REQUIRE(it!=a.hits.end());
+        auto b=it->box;
+        a.mouse(WM_LBUTTONDOWN,b.x+12,b.y+12);a.mouse(WM_LBUTTONUP,b.x+12,b.y+12);
+        RECT after{};
+        REQUIRE(GetWindowRect(h,&after)&&EqualRect(&after,&reset)&&a.v.page==Page::Settings&&a.notice.empty());
+        Store s;Library lib;REQUIRE(s.open(resetDb,lib));
+        auto savedReset=lib.prefs.windowPosition;
+        REQUIRE(savedReset&&savedReset->width==after.right-after.left&&savedReset->height==after.bottom-after.top);
+        REQUIRE(savedReset->x==after.left&&savedReset->y==after.top&&!lib.prefs.resume);
+        a.mouseX=a.mouseY=-1;
+        REQUIRE(GetClientRect(h,&client));
+        capture(a,root+L"size-after.png",a.scale,client.right,client.bottom);
+        a.focus=-1;
+        for(size_t i=0;i<a.hits.size();++i) if(a.hits[i].label==L"기본 해상도로 재조정") a.focus=int(i);
+        REQUIRE(a.focus>=0&&a.hits[a.focus].label==L"기본 해상도로 재조정");
+        a.key(VK_RETURN,false,false);
+        REQUIRE(GetWindowRect(h,&after)&&EqualRect(&after,&reset)&&!IsWindowVisible(h));
+        close(h);
+    }
+    {
+        App a;HWND h=createPlayerWindow(a,instance,resetDb);RECT again{};
+        REQUIRE(h&&GetWindowRect(h,&again)&&EqualRect(&again,&reset));
+        close(h);
+    }
+    pass("T53 first size, saved size, settings reset by mouse and keyboard, immediate persistence and restart");
+    auto neighbor=std::find_if(screens.begin(),screens.end(),[&](const auto& s){
+        return s.area.right==mainScreen->area.left&&s.dpi==mainScreen->dpi&&
+               min(s.work.bottom,mainScreen->work.bottom)-max(s.work.top,mainScreen->work.top)>800;
+    });
+    if(neighbor!=screens.end()&&mainScreen->dpi==96) {
+        const Str actual=root+L"display-actual.db";
+        LONG top=max(neighbor->work.top,mainScreen->work.top)+32;
+        RECT wanted{mainScreen->area.left-417,top,mainScreen->area.left+874,top+746};
+        {
+            App a;HWND h=createPlayerWindow(a,instance,actual);REQUIRE(h&&!IsWindowVisible(h));
+            SendMessageW(h,WM_ENTERSIZEMOVE,0,0);
+            REQUIRE(SetWindowPos(h,nullptr,wanted.left,top,1291,746,SWP_NOZORDER|SWP_NOACTIVATE));
+            SendMessageW(h,WM_EXITSIZEMOVE,0,0);
+            close(h);
+        }
+        {
+            App a;HWND h=createPlayerWindow(a,instance,actual);RECT live{};
+            REQUIRE(h&&GetWindowRect(h,&live)&&EqualRect(&live,&wanted));
+            SendMessageW(h,WM_DISPLAYCHANGE,32,0);
+            REQUIRE(a.displayChangeDue!=0);
+            a.displayChangeDue=1;SendMessageW(h,WM_TIMER,1,0);
+            REQUIRE(!a.displayChangeDue&&GetWindowRect(h,&live)&&EqualRect(&live,&wanted));
+            restoreDisplays(a,{*mainScreen});
+            REQUIRE(GetWindowRect(h,&live)&&live.left==mainScreen->work.left&&live.right-live.left==1291);
+            restoreDisplays(a,screens);
+            REQUIRE(GetWindowRect(h,&live)&&EqualRect(&live,&wanted));
+            a.resetWindowSize();
+            auto size=defaultWindowSize(*neighbor);
+            REQUIRE(GetWindowRect(h,&live)&&live.left==wanted.left&&live.top==wanted.top);
+            REQUIRE(live.right-live.left==size.cx&&live.bottom-live.top==size.cy);
+            close(h);
+        }
+        pass("T45 two connected monitors, hidden real app moved across seam, exact restart and simulated hotplug");
+
+        if(neighbor->work.right-neighbor->work.left>=1250&&mainScreen->work.right-mainScreen->work.left>=1250) {
+            const Str secondaryDb=root+L"display-secondary.db";
+            RECT previous{neighbor->work.left+40,top,neighbor->work.left+1240,top+702};
+            {
+                App a;HWND h=createPlayerWindow(a,instance,secondaryDb);REQUIRE(h&&!IsWindowVisible(h));
+                REQUIRE(SetWindowPos(h,nullptr,previous.left,top,1200,702,SWP_NOZORDER|SWP_NOACTIVATE));
+                SendMessageW(h,WM_EXITSIZEMOVE,0,0);
+                restoreDisplays(a,{*mainScreen});
+                RECT live{};REQUIRE(GetWindowRect(h,&live));
+                const auto& primaryWork=mainScreen->work;
+                REQUIRE(live.left==primaryWork.left+(primaryWork.right-primaryWork.left-1200)/2);
+                REQUIRE(live.top==primaryWork.top+(primaryWork.bottom-primaryWork.top-702)/2);
+                REQUIRE(live.right-live.left==1200&&live.bottom-live.top==702);
+                close(h); // The single-screen placement must not overwrite the two-screen entry.
+            }
+            {
+                App a;HWND h=createPlayerWindow(a,instance,secondaryDb);RECT live{};
+                REQUIRE(h&&GetWindowRect(h,&live)&&EqualRect(&live,&previous));
+                close(h);
+            }
+            pass("T46 full secondary window, simulated disconnect centers on primary, reopen on original display");
+        }
+    }
+}
+void settingsScrollTests() {
+    App a;a.init();a.W=780;a.H=405;
+    REQUIRE(a.store.open(root+L"settings-scroll.db",a.lib));
+    a.go(Page::Settings);
+    auto render=[&](Str name) {capture(a,root+L"scroll-"+name+L".png",1,780,405);};
+    auto find=[&](const Str& name) {
+        for(int i=0;i<int(a.hits.size());++i) if(a.hits[i].label==name) return i;
+        throw std::runtime_error("Missing settings action");
+    };
+    auto box=[&](const Str& name) {return a.hits[find(name)].box;};
+    auto click=[&](const Str& name) {
+        auto b=box(name);REQUIRE(b.h>0);
+        float x=b.x+b.w/2,y=b.y+b.h/2;
+        REQUIRE(a.which(x,y)==find(name));
+        a.mouse(WM_LBUTTONDOWN,x,y);a.mouse(WM_LBUTTONUP,x,y);
+        a.mouseX=a.mouseY=-1;
+    };
+    auto fixed=[&](Str first,Str last) {
+        auto read=[&](Str name) {
+            auto bytes=testBytes(root+L"scroll-"+name+L".png");
+            return decodeImage(bytes,1280);
+        };
+        auto before=read(first),after=read(last);
+        REQUIRE(before&&after&&before->w==780&&before->h==405&&after->w==780&&after->h==405);
+        for(UINT y=0;y<405;++y) if(y<a.listY||y>=a.settingsBottom()) {
+            size_t pos=y*780*4;
+            REQUIRE(!memcmp(before->pixels.data()+pos,after->pixels.data()+pos,780*4));
+        }
+    };
+    render(L"top");
+    REQUIRE(a.limit>0&&a.v.scroll==0&&box(L"다시 저장").h==0);
+    auto reset=box(L"기본 해상도로 재조정");
+    auto scroll=box(L"스크롤");
+    float x=scroll.x+scroll.w/2;
+    a.mouse(WM_LBUTTONDOWN,x,scroll.y+5);
+    a.mouse(WM_MOUSEMOVE,x,scroll.y+scroll.h);
+    a.mouse(WM_LBUTTONUP,x,scroll.y+scroll.h);
+    a.mouseX=a.mouseY=-1;
+    REQUIRE(!a.drag&&a.v.scroll==a.limit);
+    render(L"end");fixed(L"top",L"end");
+    REQUIRE(box(L"테마 관리").h==0&&box(L"다시 저장").h==36);
+    REQUIRE(a.which(reset.x+6,reset.y+8)==find(L"기본 해상도로 재조정"));
+    for(auto& hit:a.hits) if(hit.settingRow>=0) {
+        REQUIRE(hit.box.y>=a.listY&&hit.box.y+hit.box.h<=a.settingsBottom()+.1f);
+    }
+    click(L"다시 저장");REQUIRE(!a.notice.empty());a.notice.clear();
+    a.key(VK_HOME,false,false);REQUIRE(a.v.scroll==0);
+    a.key(VK_NEXT,false,false);REQUIRE(a.v.scroll>0);
+    a.key(VK_PRIOR,false,false);REQUIRE(a.v.scroll==0);
+    a.wheel(64);render(L"part");
+    REQUIRE(a.v.scroll==64&&box(L"테마").y==a.listY&&box(L"테마").h<20);
+    click(L"동작 설정");REQUIRE(a.v.page==Page::Playback&&a.v.scroll==0);
+    render(L"playback-top");
+    REQUIRE(a.limit>0&&box(L"정지").h==0);
+    a.key(VK_END,false,false);render(L"playback-end");fixed(L"playback-top",L"playback-end");
+    REQUIRE(a.v.scroll==a.limit&&box(L"정지").h==36&&box(L"왼쪽 방향키 늘리기").h==0);
+    click(L"정지");REQUIRE(a.prefs.playback.stopOnBlank);
+    a.back();render(L"back");REQUIRE(a.v.page==Page::Settings&&a.v.scroll==64);
+    a.key(VK_HOME,false,false);render(L"home");
+    a.focus=find(L"장치 선택")-1;
+    a.key(VK_TAB,false,false);REQUIRE(a.focus==find(L"장치 선택")&&a.v.scroll>0);
+    a.key(VK_TAB,false,false);render(L"tab");
+    REQUIRE(a.focus==find(L"다시 저장")&&box(L"다시 저장").h==36);
+    a.key(VK_TAB,true,false);a.key(VK_TAB,true,false);a.key(VK_TAB,true,false);
+    render(L"reverse");REQUIRE(a.focus==find(L"동작 설정")&&box(L"동작 설정").h==36);
+    a.key(VK_END,false,false);
+    capture(a,root+L"scroll-wide.png",1);
+    REQUIRE(!a.limit&&!a.v.scroll&&box(L"다시 저장").h==36);
+    capture(a,root+L"scroll-150.png",1.5f);
+    REQUIRE(a.limit>0);
+    a.key(VK_END,false,false);capture(a,root+L"scroll-end-150.png",1.5f);
+    REQUIRE(a.v.scroll==a.limit&&box(L"다시 저장").h==36);
+    pass("T54 scrollable settings and playback, clipped clicks, fixed header and player pixels, drag, Tab, return and resize");
+}
 int wmain(int argc,wchar_t** argv) {
     if(argc<2) return 2;
     root=Str(argv[1])+L"\\";
@@ -798,7 +1585,9 @@ int wmain(int argc,wchar_t** argv) {
     int result=0;
     try {
         if(argc>2) checkpoint();
-        database();queueTests();fileTests();themeTests();afterglowTests();barTests();playbackTests();clickTests();uiTests();
+        windowTests();
+        database();queueTests();fileTests();themeTests();afterglowTests();barTests();playbackTests();clickTests();loopTests();fontTests();uiTests();
+        iconRenderTests();shellIconUpgradeTests();typographyTests();settingsScrollTests();
     } catch(Error& e) {
         char msg[1024]{};
         WideCharToMultiByte(CP_UTF8,0,e.why.c_str(),-1,msg,1024,nullptr,nullptr);

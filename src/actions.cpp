@@ -5,10 +5,27 @@ App::~App() {
     if(editBg) DeleteObject(editBg);
     if(editFont) DeleteObject(editFont);
 }
+void App::updateEditFont() {
+    if(!edit) return;
+    auto next=CreateFontW(-int(15*scale),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,skin->editFamily.c_str());
+    if(!next) return;
+    auto old=editFont;
+    editFont=next;
+    SendMessageW(edit,WM_SETFONT,WPARAM(editFont),TRUE);
+    if(old) DeleteObject(old);
+}
 void App::theme(Style style) {
-    skin=style?style:builtin(prefs.dark);
+    auto next=style?style:builtin(prefs.dark);
+    bool changedFont=wcscmp(skin->textFamily(),next->textFamily())!=0;
+    skin=next;
     c=skin->colors;
     pictures.clear();
+    fonts.clear();
+    if(changedFont) {
+        lyricHeights.clear();
+        updateEditFont();
+    }
     if(!hwnd) return;
     BOOL dark=prefs.dark;
     DwmSetWindowAttribute(hwnd,DWMWA_USE_IMMERSIVE_DARK_MODE,&dark,sizeof(dark));
@@ -207,10 +224,12 @@ void App::prepare(bool autoNext) {
         save(Store::Settings);
     }
     automatic=autoNext; state=Preparing; problem.clear();
-    setGain(); player.play(*song(),prefs.device,q.pos);
+    if(segment.active()&&!segment.contains(q.pos)) q.pos=segment.a;
+    setGain(); player.play(*song(),prefs.device,q.pos,segment);
     refresh();
 }
 void App::changed(bool play,bool autoNext,bool paused) {
+    segment={};
     backgroundPress.reset();
     if(drag==1) {drag=0; pressed=-1; ReleaseCapture();}
     player.stop(); state=paused&&song()?Paused:Stopped; problem.clear();
@@ -227,6 +246,7 @@ void App::pause() {
     player.stop(); state=Paused; save(Store::Position); refresh();
 }
 void App::stop() {
+    segment={};
     player.stop(); state=Stopped; q.pos=0; failed.clear(); problem.clear();
     save(Store::Position); refresh();
 }
@@ -242,9 +262,42 @@ void App::toggle() {
     if(song()->ms&&q.pos>=song()->ms) q.pos=0;
     failed.clear(); prepare();
 }
+void App::clearSegment() {
+    bool resume=segment.active()&&sounding();
+    segment={};
+    if(resume) {
+        q.pos=player.position;
+        prepare();
+    }
+    refresh();
+}
+void App::markSegment() {
+    if(drag==1) return;
+    if(!song()) {note(L"구간을 반복할 곡을 먼저 선택하세요.");return;}
+    if(segment.active()) {clearSegment();return;}
+    // Audio can already be moving before the next UI tick consumes Started.
+    Id pos=sounding()?player.position.load():q.pos;
+    if(song()->ms) pos=min(pos,song()->ms);
+    if(segment.a<0) {
+        segment.a=song()->ms&&pos>=song()->ms?0:pos;
+        if(!sounding()) toggle();
+    } else {
+        if(pos<=segment.a) {
+            note(L"시작점 A보다 뒤에서 끝점 B를 지정하세요.  ·  Esc로 취소");
+            return;
+        }
+        segment.b=pos;
+        q.pos=segment.a;
+        failed.clear(); follow=true;
+        prepare();
+        save(Store::Position);
+    }
+    refresh();
+}
 void App::seek(Id pos) {
     if(!song()||!song()->ms) return;
     q.pos=clamp(pos,0LL,song()->ms);
+    if(segment.active()&&!segment.contains(q.pos)) segment={};
     if(sounding()) prepare();
     else if(state==Stopped) state=Paused;
     follow=true; save(Store::Position); refresh();
@@ -291,6 +344,7 @@ void App::tick() {
             q.pos=player.position; state=Paused; deviceLost=true;
             problem=event->message; note(problem,{},10000); save(Store::Position);
         } else {
+            segment={};
             missing.insert(q.current());
             if(automatic) {
                 failed.insert(q.rows[q.at].id);

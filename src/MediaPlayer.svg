@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" width="512" height="512" viewBox="0 0 512 512">
+  <title>Media Player</title>
+  <polygon id="outer" inkscape:label="검정 정9각형" fill="#000000" points="256.0000,0.0839 425.6420,61.8285 515.9066,218.1715 484.5580,395.9580 346.2646,512.0000 165.7354,512.0000 27.4420,395.9580 -3.9066,218.1715 86.3580,61.8285"/>
+  <polygon id="inner" inkscape:label="흰 정7각형" fill="#ffffff" points="256.0000,69.0000 408.4571,142.4195 446.1109,307.3916 340.6073,439.6889 171.3927,439.6889 65.8891,307.3916 103.5429,142.4195"/>
+  <polygon id="play" inkscape:label="재생 버튼" fill="#000000" points="189,149 389,264 189,379"/>
+</svg>

@@ -1,4 +1,5 @@
 #include "app.h"
+#include "window_position.h"
 
 namespace sori {
 void App::lyricsPanel(Box b) {
@@ -86,27 +87,25 @@ void App::now() {
     art(coverBox,t->id,covers.contains(t->id)?covers.at(t->id):Art{});
     float x=left+side+(room>620?38:21);
     float w=split-x-(wordsOpen?14:0);
-    int titleSize=w>320?32:w>218?25:20;
     float dy=mid-(wordsOpen?96.f:116.f);
     nowContent.push_back(measuredText(L"MP3    /    "+clockText(t->ms),{x,dy,w,23},13,c.faint,700));
-    Str display=t->title;
-    while(titleSize>18 && height(display,w,titleSize)>78) --titleSize;
-    if(height(display,w,titleSize)>78) {
-        size_t low=0,high=display.size();
-        while(low+1<high) {
-            auto n=(low+high)/2;
-            if(height(display.substr(0,n)+L"…",w,titleSize)<=78) low=n;
-            else high=n;
-        }
-        if(low&&IS_HIGH_SURROGATE(display[low-1])) --low;
-        display=display.substr(0,low)+L"…";
-    }
-    measuredText(display,{x,dy+30,w,78},titleSize,c.text,700,&nowContent);
+    Box titleBox{x,dy+30,w,78};
+    const auto& title=fitTitle(t->title,titleBox.w,titleBox.h);
+    if(title.layout) drawMeasured(title.layout.Get(),title.length,titleBox,c.text,&nowContent);
+    else measuredText(t->title,titleBox,18,c.text,700,&nowContent);
     nowContent.push_back(measuredText(t->artistName(),{x,dy+114,w,26},17,c.accent,700));
-    auto album=measuredText(t->albumName(),{x,dy+145,w,26},15,c.sub);
+    auto album=measuredText(t->albumName(),{x,dy+145,w,26},15,c.sub,400,nullptr,0,skin->typography.nowAlbumSpacing);
     hit(album,L"앨범 열기",[this,s=t->albumName()]{albumPage(s);});
     glyph({x-7,dy+177,37,36},t->fav?0xe735:0xe734,L"즐겨찾기",[this,id=t->id]{favorite(id);},t->fav,20,Part::Favorite);
-    if(!wordsOpen) button({x+42,dy+177,min(w-42,160.f),36},L"가사 파일 연결",[this]{attachLyrics();},2);
+    if(!wordsOpen) {
+        Box link{x+42,dy+177,min(w-42,160.f),36};
+        bool primary=skin->primaryLyricsButton;
+        button(link,L"가사 파일 연결",[this]{attachLyrics();},primary?1:2);
+        // A white accent on a white primary surface needs a contrasting inner ring.
+        bool focused=focus==int(hits.size())-1;
+        if(primary&&(focused||link.has(mouseX,mouseY)))
+            edge(link.inset(3),c.onPrimary,max(0.f,radius(Part::PrimaryButton,link,8)-3),focused?2.f:1.f);
+    }
     if(wordsOpen) {
         fill({split,y+10,1,bottom-y-20},c.rule);
         float gap=W<900?19.f:32.f;
@@ -121,58 +120,99 @@ void App::switchMark(float x,float y,bool on) {
     panel(Part::Toggle,{x,y-13,49,26},on?c.primary:c.faint,13);
     circle(x+(on?36:13),y,9,on?c.onPrimary:c.bg);
 }
+namespace {
+enum class Setting { Theme, Playback, Resume, Output, Library };
+struct SettingsRow {Setting id;const wchar_t* title;wchar_t icon;};
+constexpr SettingsRow settingsRows[]={
+    {Setting::Theme,L"테마",0xe790},
+    {Setting::Playback,L"재생 동작",0xe768},
+    {Setting::Resume,L"이어 듣기",0xe823},
+    {Setting::Output,L"출력 장치",0xe767},
+    {Setting::Library,L"로컬 보관함",0xe8f1}
+};
+constexpr float versionHeight=34;
+}
+void App::layoutSettings() {
+    listY=settingsTop()+(H<535?43:49);
+    rowH=82;
+    limit=max(0.f,listY+std::size(settingsRows)*rowH+versionHeight-settingsBottom());
+}
+void App::finishSettingsList(size_t first) {
+    unclip();
+    // Offscreen controls stay in the tab order, but only the visible part accepts clicks.
+    for(auto i=first;i<hits.size();++i) {
+        auto& b=hits[i].box;
+        hits[i].settingRow=int((b.y+b.h/2+v.scroll-listY)/rowH);
+        float bottom=min(b.y+b.h,settingsBottom());
+        b.y=clamp(b.y,listY,settingsBottom());
+        b.h=max(0.f,bottom-b.y);
+    }
+    scrollBar(listY,settingsBottom(),v.scroll,limit,3);
+}
 void App::settings() {
-    float top=(H<535?56.f:83.f)+(store.writable()?0:24);
+    float top=settingsTop();
     float x=max(pad,(W-790)/2),w=W-2*x;
     glyph({x-7,top,35,40},0xe72b,L"뒤로",[this]{back();});
-    text(L"설정",{x+40,top,w-60,40},25,c.text,700);
-    float y=top+(H<535?43:49);
-    float step=min(86.f,(barY-y-6)/5),body=step-(step>=60?7:4);
-    float bh=min(36.f,body-4);
-    auto action=[&]{return Box{x+w-152,y+(body-bh)/2,132,bh};};
-    auto card=[&](Str name,Str description,wchar_t glyphCode,float reserve=0) {
-        panel(Part::Card,{x,y,w,body},c.hover,11);
-        icon(glyphCode,{x+9,y,48,body},21,c.accent);
+    text(L"설정",{x+40,top,w-348,40},25,c.text,700);
+    text(to_wstring(defaultWindowDips.cx)+L" × "+to_wstring(defaultWindowDips.cy),
+         {x+w-300,top,106,40},14,c.sub,400,2);
+    button({x+w-180,top+2,180,36},L"기본 해상도로 재조정",[this]{resetWindowSize();},2,0xe9a6);
+    auto first=hits.size();
+    clip({x,listY,w,settingsBottom()-listY});
+    float y=listY-v.scroll,body=rowH-8;
+    for(auto row:settingsRows) {
+        Box card{x,y,w,body},action{x+w-152,y+(body-36)/2,132,36};
         float mid=y+body/2;
-        if(body<51) {
-            text(name,{x+60,y,96,body},15,c.text,700);
-            text(description,{x+164,y,w-332-reserve,body},13,c.sub);
-        } else {
-            text(name,{x+64,mid-24,w-239,24},15,c.text,700);
+        panel(Part::Card,card,c.hover,11);
+        icon(row.icon,{x+9,y,48,body},21,c.accent);
+        text(row.title,{x+64,mid-24,w-239,24},15,c.text,700);
+        auto describe=[&](const Str& description,float reserve=0) {
             text(description,{x+64,mid+1,w-239-reserve,22},13,c.sub);
+        };
+        switch(row.id) {
+        case Setting::Theme: {
+            describe(skin->name,74);
+            hit(card,row.title,[this]{go(Page::Themes);});
+            const Color tones[]={c.primary,c.accent,c.field};
+            for(int i=0;i<3;++i) {
+                circle(x+w-226+22*i,mid,8,tones[i]);
+                circle(x+w-226+22*i,mid,8,c.sub,1,.36f);
+            }
+            button(action,L"테마 관리",[this]{go(Page::Themes);},2);
+            break;
         }
-    };
-    card(L"테마",skin->name,0xe790,74);
-    hit({x,y,w,body},L"테마",[this]{go(Page::Themes);});
-    const Color tones[]={c.primary,c.accent,c.field};
-    for(int i=0;i<3;++i) {
-        circle(x+w-226+22*i,y+body/2,8,tones[i]);
-        circle(x+w-226+22*i,y+body/2,8,c.sub,1,.36f);
+        case Setting::Playback: {
+            const auto& opts=prefs.playback;
+            describe(L"←  "+to_wstring(opts.left)+L"초 뒤로     →  "+to_wstring(opts.right)+L"초 앞으로     ·     음량 간격 "+to_wstring(opts.volumeStep)+L"%");
+            hit(card,row.title,[this]{go(Page::Playback);});
+            button(action,L"동작 설정",[this]{go(Page::Playback);},2);
+            break;
+        }
+        case Setting::Resume:
+            describe(L"대기열과 위치를 이 PC에 저장합니다. 끄면 저장된 세션을 지웁니다.");
+            switchMark(x+w-82,mid,prefs.resume);
+            hit(card,prefs.resume?L"이어 듣기 끄기":L"이어 듣기 켜기",[this]{
+                auto next=lib;next.prefs.resume=!prefs.resume;
+                if(commit(move(next),Store::Settings|Store::Session)&&store.writable())
+                    note(prefs.resume?L"다음 실행 때 멈춘 자리에서 이어 들을 수 있습니다.":L"저장된 재생 세션을 지웠습니다.");
+            });
+            break;
+        case Setting::Output: {
+            Str device=prefs.device.empty()?L"첫 재생 시 기본 장치로 고정":L"선택한 장치가 연결되어 있지 않습니다.";
+            for(auto& d:outputs) if(prefs.device==d.id) device=d.name;
+            describe(device);
+            button(action,L"장치 선택",[this]{pickDevice();},2);
+            break;
+        }
+        case Setting::Library:
+            describe(store.writable()?L"자동 저장 중  ·  원본 음원과 가사는 변경하지 않습니다.":L"임시 모드  ·  기존 데이터는 보호됩니다.");
+            if(store.writable()) button(action,L"다시 저장",[this]{if(save(Store::All))note(L"저장했습니다.");});
+            break;
+        }
+        y+=rowH;
     }
-    button(action(),L"테마 관리",[this]{go(Page::Themes);},2);
-    y+=step;
-    const auto& opts=prefs.playback;
-    card(L"재생 동작",L"←  "+to_wstring(opts.left)+L"초 뒤로     →  "+to_wstring(opts.right)+L"초 앞으로     ·     음량 간격 "+to_wstring(opts.volumeStep)+L"%",0xe768);
-    hit({x,y,w,body},L"재생 동작",[this]{go(Page::Playback);});
-    button(action(),L"동작 설정",[this]{go(Page::Playback);},2);
-    y+=step;
-    card(L"이어 듣기",L"대기열과 위치를 이 PC에 저장합니다. 끄면 저장된 세션을 지웁니다.",0xe823);
-    switchMark(x+w-82,y+body/2,prefs.resume);
-    hit({x,y,w,body},prefs.resume?L"이어 듣기 끄기":L"이어 듣기 켜기",[this]{
-        auto next=lib; next.prefs.resume=!prefs.resume;
-        if(commit(move(next),Store::Settings|Store::Session)&&store.writable())
-            note(prefs.resume?L"다음 실행 때 멈춘 자리에서 이어 들을 수 있습니다.":L"저장된 재생 세션을 지웠습니다.");
-    });
-    y+=step;
-    Str device=prefs.device.empty()?L"첫 재생 시 기본 장치로 고정":L"선택한 장치가 연결되어 있지 않습니다.";
-    for(auto& d:outputs) if(prefs.device==d.id) device=d.name;
-    card(L"출력 장치",device,0xe767);
-    button(action(),L"장치 선택",[this]{pickDevice();},2);
-    y+=step;
-    card(L"로컬 보관함",store.writable()?L"자동 저장 중  ·  원본 음원과 가사는 변경하지 않습니다.":L"임시 모드  ·  기존 데이터는 보호됩니다.",0xe8f1);
-    if(store.writable()) button(action(),L"다시 저장",[this]{if(save(Store::All))note(L"저장했습니다.");});
-    y+=step;
-    if(barY-y>34) text(L"Sori   0.5.0     ·     Windows x64     ·     로컬 MP3 플레이어",{x+3,y,w,34},13,c.faint);
+    text(L"Sori   0.11.4     ·     Windows x64     ·     로컬 MP3 플레이어",{x+3,y,w,versionHeight},13,c.faint);
+    finishSettingsList(first);
 }
 void App::inputLayer() {
     hits.clear();

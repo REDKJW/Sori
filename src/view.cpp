@@ -87,12 +87,19 @@ void App::glyph(Box b,wchar_t code,Str label,Fn fn,bool active,int size,Part par
     outline(part,face,7);
     hit(b,label,move(fn));
 }
+void Canvas::mediaMark(Box b) {
+    if(b.w<=0||b.h<=0) return;
+    auto at=[&](double x,double y) { return Pt{b.x+b.w*float(x/512),b.y+b.h*float(y/512)}; };
+    // The outer polygon extends slightly beyond the SVG viewport on both sides.
+    clip(b);
+#include "MediaPlayer.inc"
+    unclip();
+}
 void App::header() {
     float h=H<535?51.f:64.f;
     Box strip{0,0,W,h}, logo{pad-2,h/2-15,30,30};
     const auto bar=paintBar(Part::Header,{0,0,W,H},strip);
-    if(!picture(Part::Logo,logo,5)) wave(pad,h/2,.95f,bar.palette.accent);
-    outline(Part::Logo,logo,5);
+    headerLogo(logo);
     Box brand{pad+37,0,68,h-2};
     text(L"Sori",brand,23,bar.at(brand).text,700);
     float x=pad+121;
@@ -157,7 +164,8 @@ void App::controls() {
         loadArt(t->id); art(sleeve,t->id,covers.contains(t->id)?covers.at(t->id):Art{});
     } else {
         if(!picture(Part::Cover,sleeve,8)) {
-            fill(sleeve,ink.field,radius(Part::Cover,sleeve,8)); wave(pad+dim/2-11,y,.8f,ink.accent);
+            fill(sleeve,ink.field,radius(Part::Cover,sleeve,8));
+            mediaMark(sleeve.inset(dim*.2f));
         }
         outline(Part::Cover,sleeve,8);
     }
@@ -168,7 +176,8 @@ void App::controls() {
     if(state==Paused) sub=deviceLost?L"출력 장치 확인":L"일시정지";
     float tx=pad+dim+13;
     Box nameBox{tx,y-26,start-tx-6,26},subBox{tx,y+1,start-tx-6,22};
-    auto nameArea=measuredText(title,nameBox,15,bar.at(nameBox).text,700);
+    auto nameArea=measuredText(title,nameBox,15,bar.at(nameBox).text,700,nullptr,0,
+                               t?skin->typography.playerTitleSpacing:0.f);
     auto subArea=measuredText(sub,subBox,13,state==Failure?ink.danger:bar.at(subBox).sub);
     if(v.page!=Page::Now) {
         auto open=[this]{go(Page::Now);};
@@ -213,13 +222,47 @@ void App::controls() {
         auto next=lib; next.queue.repeat=(q.repeat+1)%3;
         if(commit(move(next),Store::Session)) note(q.repeat==2?L"한 곡 반복":q.repeat?L"전체 반복":L"반복 꺼짐");
     },q.repeat!=0);
+    const bool marked=segment.a>=0,looping=segment.active();
+    Box ab{x,y-20,tight?42.f:46.f,40};
+    auto face=ab.inset(3);
+    auto colors=bar.at(face);
+    bool hover=ab.has(mouseX,mouseY);
+    float corner=radius(Part::Icon,face,7);
+    if(looping) fill(face,colors.primary,corner);
+    else if(marked) edge(face,colors.accent,corner,1.5f);
+    if(hover) fill(face,colors.text,corner,.08f);
+    text(marked&&!looping?L"A…":L"A–B",ab,13,looping?colors.onPrimary:marked||hover?colors.text:colors.sub,700,1);
+    outline(Part::Icon,face,7);
+    hit(ab,looping?L"구간 반복 해제 (L)":marked?L"끝점 B 지정 (L)":L"구간 반복 시작 (L)",[this]{markSegment();});
+    x+=ab.w;
     Id pos=drag==1?seekDraft:q.pos,duration=t?t->ms:0;
     float volumeX=W-pad-(tight?111.f:165.f);
-    Box elapsed{x+1,y-14,48,28},total{volumeX-59,y-14,50,28};
+    float span=volumeX-x;
+    bool compact=span<210;
+    Box elapsed=compact?Box{x,y+8,52,23}:Box{x+1,y-14,48,28};
+    Box total=compact?Box{volumeX-55,y+8,52,23}:Box{volumeX-59,y-14,50,28};
+    Box rail=compact?Box{x+8,y-16,span-17,26}:Box{x+54,y-17,span-117,34};
     text(clockText(pos),elapsed,13,bar.at(elapsed).text,700,1);
-    x+=54;
-    slider({x,y-17,volumeX-x-63,34},duration?float(pos)/duration:0,duration?1:0,L"재생 위치",ink);
     text(clockText(duration),total,13,bar.at(total).sub,400,1);
+    slider(rail,duration?float(pos)/duration:0,duration?1:0,L"재생 위치",ink);
+    if(marked) {
+        auto precise=[](Id ms) {
+            wchar_t part[8];swprintf_s(part,L".%03lld",ms%1000);
+            return clockText(ms)+part;
+        };
+        Box status{x,y-35,span,18};
+        Str range=precise(segment.a);
+        if(looping) range=compact?range+L" – "+precise(segment.b):L"A  "+range+L"     B  "+precise(segment.b);
+        else range=L"A  "+range+L"   측정 중";
+        text(range,status,compact?11:12,bar.at(status).text,600,1);
+        if(duration) {
+            auto point=[&](Id ms){return rail.x+rail.w*clamp(float(ms)/duration,0.f,1.f);};
+            float left=point(segment.a),right=point(looping?segment.b:pos),cy=rail.y+rail.h/2;
+            fill({left,cy-5,right-left,10},ink.accent,2,.32f);
+            fill({left-1,cy-7,2,14},ink.accent,1);
+            if(looping) fill({right-1,cy-7,2,14},ink.accent,1);
+        }
+    }
     glyph({volumeX,y-19,36,38},prefs.muted?0xe74f:0xe767,prefs.muted?L"음소거 해제":L"음소거",[this]{
         auto next=lib; next.prefs.muted=!prefs.muted;commit(move(next),Store::Settings);
     },prefs.muted,18,Part::Mute,&bar);
@@ -236,6 +279,7 @@ void App::empty(Str title,Str subtitle,Str action,Fn fn) {
     if(r) {
         Box b{x-r,top,2*r,2*r};
         if(!picture(Part::Empty,b,8)) record(x,top+r,r);
+        else if(skin->legacyRecord) mediaMark(b.inset(b.w*.355f));
         outline(Part::Empty,b,8);
         top+=2*r+15;
     }
@@ -379,7 +423,7 @@ void App::lines() {
         bool bad=missing.contains(t.id);
         text((bad?L"확인 필요  ·  ":queue&&r.reserved?L"예약  ·  ":L"")+t.title,
             {pad+68,top,artist-pad-104,rowH},15,bad?c.danger:playing?c.accent:c.text,700);
-        if(playing) wave(artist-32,mid,.59f,c.primary);
+        if(playing) mediaMark({artist-34,mid-10,20,20});
         text(t.artistName(),{artist,top,album-artist-16,rowH},14,c.sub);
         float lo=max(listY,top),high=min(barY,top+rowH);
         hit({pad,lo,width,high-lo},t.title,[this,id=r.id]{select(id,GetKeyState(VK_CONTROL)<0,GetKeyState(VK_SHIFT)<0);},r.id).tooltip=false;

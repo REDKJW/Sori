@@ -127,22 +127,35 @@ void App::layout() {
     if(!store.writable()) listY+=24;
     size_t count=v.page==Page::Lists?lists.size():v.page==Page::Albums?albums.size():visible.size();
     limit=max(0.f,count*rowH-(barY-listY-6));
+    if(v.page==Page::Settings) layoutSettings();
+    if(v.page==Page::Playback) layoutPlayback();
     v.scroll=clamp(v.scroll,0.f,limit);
+    if(settingsPage()) revealSetting(focus);
     float w=min(364.f,W*.346f),x=W-pad-147-w;
     editBox={x+38,(H<535?63.f:83.f)+8.f+(store.writable()?0:24),w-75,24};
     updateEdit(false);
+}
+void App::revealSetting(int index) {
+    if(index<0||index>=int(hits.size())||hits[index].settingRow<0) return;
+    float top=hits[index].settingRow*rowH;
+    float bottom=top+rowH;
+    if(top<v.scroll) v.scroll=top;
+    else if(bottom>v.scroll+settingsBottom()-listY)
+        v.scroll=clamp(bottom-(settingsBottom()-listY),0.f,limit);
 }
 void App::key(UINT vk,bool shift,bool ctrl) {
     if(vk==VK_TAB) {
         int n=int(hits.size());
         auto next=focus+(shift?-1:1);
-        if(GetFocus()==edit) next=shift?n-1:0;
+        if(edit&&GetFocus()==edit) next=shift?n-1:0;
         if(next>=n||next<0) {
             focus=-1;
             if(IsWindowVisible(edit)) {SetFocus(edit);return;}
             next=shift?n-1:0;
         }
-        SetFocus(hwnd); focus=next; hoverSince=0; refresh(); return;
+        SetFocus(hwnd); focus=next;
+        if(settingsPage()) revealSetting(focus);
+        hoverSince=0; refresh(); return;
     }
     if(modal) {
         if(vk==VK_ESCAPE) closeInput(false);
@@ -151,6 +164,11 @@ void App::key(UINT vk,bool shift,bool ctrl) {
             else closeInput(true);
         }
         return;
+    }
+    if(settingsPage()&&(vk==VK_UP||vk==VK_DOWN||vk==VK_HOME||vk==VK_END||vk==VK_PRIOR||vk==VK_NEXT)) {
+        float page=max(rowH,settingsBottom()-listY-rowH);
+        float delta=vk==VK_HOME?-limit:vk==VK_END?limit:vk==VK_PRIOR?-page:vk==VK_NEXT?page:vk==VK_UP?-rowH:rowH;
+        wheel(delta);return;
     }
     if(v.page==Page::Themes && (vk==VK_UP||vk==VK_DOWN||vk==VK_HOME||vk==VK_END)) {
         const int last=int(savedThemes.size())+1;
@@ -163,6 +181,8 @@ void App::key(UINT vk,bool shift,bool ctrl) {
         themeFirst=clamp(themeFirst,max(0,index-themeRows()+1),index);
         focus=-1;chooseTheme(index);return;
     }
+    if(vk=='L'&&!ctrl&&!shift) {markSegment();return;}
+    if(vk==VK_ESCAPE&&segment.a>=0&&v.query.empty()) {clearSegment();return;}
     if(ctrl&&vk=='O') {import(chooseFiles(hwnd));return;}
     if(ctrl&&vk=='F') {
         if(v.page!=Page::Music) go(Page::Music);
@@ -293,6 +313,7 @@ void App::mouse(UINT msg,float x,float y) {
 void App::wheel(float amount) {
     backgroundPress.reset();
     if(modal) return;
+    if(settingsPage()) {pressed=-1;hoverSince=0;}
     if(v.page==Page::Themes) {
         themeFirst=clamp(themeFirst+(amount>0?1:-1),0,max(0,int(savedThemes.size())+2-themeRows()));
     } else if(v.page==Page::Now) {

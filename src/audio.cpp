@@ -99,11 +99,14 @@ struct Decoder {
             if(v.vt==VT_UI8) duration=Id(v.uhVal.QuadPart/10000);
             PropVariantClear(&v);
         }
-        if(from>0) {
-            target=from*10000;
-            v.vt=VT_I8; v.hVal.QuadPart=max(0LL,target-2000000);
-            check(reader->SetCurrentPosition(GUID_NULL,v),L"이 위치로 이동할 수 없습니다.");
-        }
+        if(from>0) seek(from);
+    }
+    void seek(Id from) {
+        data.clear(); used=0; end=false;
+        target=from*10000;
+        PROPVARIANT v{};
+        v.vt=VT_I8; v.hVal.QuadPart=max(0LL,target-2000000);
+        check(reader->SetCurrentPosition(GUID_NULL,v),L"이 위치로 이동할 수 없습니다.");
     }
     bool refill() {
         if(used<data.size()) return true;
@@ -132,6 +135,64 @@ struct Decoder {
         }
         if(!end) throw Error{bad};
         return false;
+    }
+};
+// End each buffer at B, even when B is inside an MP3 packet. Reuse the
+// unscaled PCM for short segments so wraps need neither I/O nor a new device.
+struct PlaybackSource {
+    Decoder& d;
+    Segment loop;
+    Id from,frames=0,offset=0,cursor=0;
+    vector<short> cache;
+    bool cacheable=false,replay=false;
+    Id frameAt(Id ms) const {
+        Id rate=d.format.nSamplesPerSec;
+        return ms/1000*rate+ms%1000*rate/1000;
+    }
+    PlaybackSource(Decoder& decoder,Id start,Segment segment):d(decoder),loop(segment),from(start) {
+        if(!loop.active()) return;
+        frames=max(1LL,frameAt(loop.b)-frameAt(loop.a));
+        cursor=offset=clamp(frameAt(from)-frameAt(loop.a),0LL,frames-1);
+        cacheable=frames<=16*1024*1024/d.format.nBlockAlign;
+        if(cacheable) cache.reserve(size_t(frames)*d.format.nChannels);
+    }
+    bool refill() {
+        if(!frames) return d.refill();
+        if(replay) {
+            if(cursor==frames) cursor=0;
+            return true;
+        }
+        if(cursor<frames&&d.refill()) return true;
+        // Duration metadata may overestimate the playable tail of a file.
+        if(!cursor) throw Error{bad};
+        frames=cursor;
+        cursor=0;
+        if(Id(cache.size()/d.format.nChannels)==frames) replay=true;
+        else {
+            d.seek(loop.a);
+            if(!d.refill()) throw Error{bad};
+        }
+        return true;
+    }
+    const short* consume(UINT32& n) {
+        const auto channels=d.format.nChannels;
+        if(frames) n=UINT32(min(Id(n),frames-cursor));
+        if(replay) {
+            auto p=cache.data()+size_t(cursor)*channels;
+            cursor+=n;
+            return p;
+        }
+        n=min(n,UINT32((d.data.size()-d.used)/channels));
+        auto p=d.data.data()+d.used;
+        // On resume inside a loop, cache only from the next complete pass.
+        if(cacheable&&cache.size()==size_t(cursor)*channels) cache.insert(cache.end(),p,p+n*channels);
+        d.used+=n*channels;
+        if(frames) cursor+=n;
+        return p;
+    }
+    Id position(Id played) const {
+        if(!frames) return from+played*1000/d.format.nSamplesPerSec;
+        return loop.a+((offset+played)%frames)*1000/d.format.nSamplesPerSec;
     }
 };
 struct Disconnected {};
@@ -184,10 +245,10 @@ void Player::stop() {
     ++epoch; pending.reset(); events.clear();
     wake.notify_one();
 }
-void Player::play(const Track& t,const Str& dev,Id from) {
+void Player::play(const Track& t,const Str& dev,Id from,Segment segment) {
     std::lock_guard lock(mutex);
     ++epoch; events.clear(); position=from;
-    pending=Request{epoch,t,dev,from};
+    pending=Request{epoch,t,dev,from,segment};
     wake.notify_one();
 }
 void Player::post(Event e) {
@@ -220,7 +281,8 @@ void Player::render(const Request& r) {
     file->validateMp3();
     Decoder d(file,r.from);
     if(epoch!=r.gen) return;
-    if(!d.refill()) {
+    PlaybackSource source(d,r.from,r.segment);
+    if(!source.refill()) {
         if(r.from) {post({Event::Ended,r.gen,{}}); return;}
         throw Error{bad};
     }
@@ -253,15 +315,16 @@ void Player::render(const Request& r) {
         {
             std::lock_guard lock(mutex);
             if(epoch!=r.gen) return;
-            position=r.from+max(0LL,written-padding)*1000/d.format.nSamplesPerSec;
+            position=source.position(max(0LL,written-padding));
         }
-        if(padding<capacity && d.refill()) {
-            UINT32 n=min(capacity-padding,UINT32((d.data.size()-d.used)/channels));
+        if(padding<capacity && source.refill()) {
+            UINT32 n=capacity-padding;
+            const short* input=source.consume(n);
             BYTE* raw=nullptr;
             output(sink->GetBuffer(n,&raw));
             auto out=reinterpret_cast<short*>(raw);
             int level=gain.load();
-            for(UINT32 i=0;i<n*channels;++i) out[i]=short(int(d.data[d.used++])*level/100);
+            for(UINT32 i=0;i<n*channels;++i) out[i]=short(int(input[i])*level/100);
             output(sink->ReleaseBuffer(n,level?0:AUDCLNT_BUFFERFLAGS_SILENT));
             written+=n;
             if(!started) {

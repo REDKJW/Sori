@@ -11,6 +11,13 @@ constexpr NumberSetting options[]{
     {&Opt::volumeStep,1,100,L"음량 조절 간격",L"음량 막대에서 ← →",nullptr,0xe767},
     {&Opt::restartAfter,0,Opt::maxRestart,L"이전 곡 버튼",L"이 시간부터 곡 처음으로",L"항상 이전 곡",0xe892}
 };
+constexpr int optionRows=(int(std::size(options))+1)/2;
+constexpr float clickHeight=62,hintHeight=36;
+}
+void App::layoutPlayback() {
+    listY=settingsTop()+(H<535?46:62);
+    rowH=clamp((settingsBottom()-listY-clickHeight-hintHeight)/optionRows,84.f,124.f);
+    limit=max(0.f,listY+optionRows*rowH+clickHeight+hintHeight-settingsBottom());
 }
 bool App::setPlayback(PlaybackOptions next) {
     auto before=prefs.playback;
@@ -34,7 +41,7 @@ void App::editNumber(const NumberSetting& setting) {
 }
 void App::playbackPage() {
     bool compact=H<535;
-    float top=(compact?56.f:83.f)+(store.writable()?0:24);
+    float top=settingsTop();
     float x=max(pad,(W-914)/2),w=W-2*x;
     glyph({x-7,top,35,40},0xe72b,L"뒤로",[this]{back();});
     text(L"재생 동작",{x+40,top,188,40},25,c.text,700);
@@ -52,18 +59,16 @@ void App::playbackPage() {
     },2,0xe72c);
 
     const float gap=compact?7.f:12.f;
-    float y=top+(compact?46.f:62.f);
-    float space=barY-y-(compact?10:24);
-    bool hints=space>=338;
-    float clickHeight=space>=292?62.f:42.f;
-    float height=min(117.f,(space-3*gap-clickHeight-(hints?36:0))/3);
+    auto first=hits.size();
+    clip({x,listY,w,settingsBottom()-listY});
+    float y=listY-v.scroll,height=rowH-gap;
     float width=(w-gap)/2;
     bool narrow=width<405;
     float side=narrow?34.f:38.f,field=narrow?77.f:91.f;
     for(int i=0;i<int(std::size(options));++i) {
         auto option=options[i];
         int n=opt.*option.field;
-        Box card{x+(i%2)*(width+gap),y+(i/2)*(height+gap),width,height};
+        Box card{x+(i%2)*(width+gap),y+(i/2)*rowH,width,height};
         float mid=card.y+height/2;
         panel(Part::Card,card,c.hover,11);
         float label=card.x+(narrow?44:60);
@@ -98,7 +103,7 @@ void App::playbackPage() {
         hit(value,Str(option.title)+L" 직접 입력",[this,option]{editNumber(option);});
         step(start+side+field+10,1);
     }
-    float clickY=y+3*(height+gap);
+    float clickY=y+optionRows*rowH;
     panel(Part::Card,{x,clickY,w,clickHeight},c.hover,11);
     icon(0xe962,{x+(narrow?5.f:12.f),clickY,36,clickHeight},20,c.accent);
     float titleX=x+(narrow?44:60);
@@ -115,9 +120,8 @@ void App::playbackPage() {
         },opt.stopOnBlank==reset?1:0);
     };
     choose(false);choose(true);
-    if(hints) {
-        text(L"값을 누르면 직접 입력할 수 있습니다. 위아래 키는 ‘재생 중’ 화면에서만 바뀝니다.",
-             {x+2,clickY+clickHeight+6,w-4,29},13,c.sub);
-    }
+    text(L"값을 누르면 직접 입력할 수 있습니다. 위아래 키는 ‘재생 중’ 화면에서만 바뀝니다.",
+         {x+2,clickY+clickHeight+6,w-4,29},13,c.sub);
+    finishSettingsList(first);
 }
 }
