@@ -16,8 +16,8 @@
 !/output/windows/테마_작성법.md
 !/output/windows/themes/
 /output/windows/themes/**
-!/output/windows/themes/**/
-!/output/windows/themes/**/*.soritheme
+!/output/windows/themes/테마 - 컨템포러리.soritheme
+!/output/windows/themes/테마 - 하이엔드.soritheme
 
 # Local libraries, media and credentials
 *.db

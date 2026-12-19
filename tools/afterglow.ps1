@@ -1,12 +1,12 @@
 #requires -Version 7.3
-# Build a standalone v1 theme. The sleeve and brushed metal come from the preserved draft.
-param([string]$OutputDirectory = (Join-Path $PSScriptRoot '../output/windows/themes'))
+# Build a standalone v1 theme. Reuse the sleeve and brushed metal from the packaged theme.
+param([string]$OutputDirectory = (Join-Path $PSScriptRoot '../tmp/themes'))
 $ErrorActionPreference = 'Stop'
-$source = Join-Path $PSScriptRoot '../output/preview/originals/Contemporary-First.soritheme'
-$draft = Get-Content -LiteralPath $source -Encoding utf8 -Raw | ConvertFrom-Json -AsHashtable
-if ($draft.version -ne 1 -or $draft.name -ne '컨템포러리') { throw 'Unexpected source theme' }
+$source = Join-Path $PSScriptRoot '../output/windows/themes/테마 - 하이엔드.soritheme'
+$sourceTheme = Get-Content -LiteralPath $source -Encoding utf8 -Raw | ConvertFrom-Json -AsHashtable
+if ($sourceTheme.version -ne 1 -or $sourceTheme.name -ne '테마 - 하이엔드') { throw 'Unexpected source theme' }
 foreach ($key in 'cover','player') {
-    if ($draft.images[$key] -notlike 'data:image/png;base64,*') { throw "Missing texture: $key" }
+    if ($sourceTheme.images[$key] -notlike 'data:image/png;base64,*') { throw "Missing texture: $key" }
 }
 
 Add-Type -AssemblyName System.Drawing
@@ -153,7 +153,7 @@ $theme = [ordered]@{
         notice        = [ordered]@{ width=0; radius=3 }
     }
     images = [ordered]@{
-        background=New-AfterglowWall; player=$draft.images.player; cover=$draft.images.cover
+        background=New-AfterglowWall; player=$sourceTheme.images.player; cover=$sourceTheme.images.cover
     }
 }
 foreach ($part in 'header','logo','empty','play','pause') {

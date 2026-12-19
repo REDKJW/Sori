@@ -2,9 +2,9 @@
 
 PC에 저장한 MP3를 듣고, 노래에 맞춰 가사를 보며, 재생 순서와 화면을 취향에 맞게 바꿀 수 있습니다. Windows 11 x64용 시범판 **0.4.0**입니다.
 
-**[Windows용 ZIP 다운로드](https://github.com/REDKJW/Sori/releases/download/v0.4.0-r2/Sori-0.4.0-r2-win-x64-themes.zip)** · [릴리스와 SHA-256](https://github.com/REDKJW/Sori/releases/tag/v0.4.0-r2) · [사용법과 단축키](output/windows/사용법.md) · [테마 만들기](output/windows/테마_작성법.md)
+**[Windows용 ZIP 다운로드](https://github.com/REDKJW/Sori/releases/download/v0.4.0-r3/Sori-0.4.0-win-x64.zip)** · [릴리스와 SHA-256](https://github.com/REDKJW/Sori/releases/tag/v0.4.0-r3) · [사용법과 단축키](output/windows/사용법.md) · [테마 만들기](output/windows/테마_작성법.md)
 
-![원목과 패브릭 04를 적용한 Sori 재생 화면. 왼쪽에는 기본 표지, 오른쪽에는 곡 정보, 아래에는 재생 컨트롤이 있습니다.](docs/images/sori-04.png)
+![컨템포러리 테마를 적용한 Sori 재생 화면](docs/images/sori-contemporary-now.png)
 
 ## 첫 곡 듣기
 
@@ -26,14 +26,12 @@ PC에 저장한 MP3를 듣고, 노래에 맞춰 가사를 보며, 재생 순서�
 
 | 테마 | 화면 특징 | 미리보기 |
 | --- | --- | --- |
-| 원목과 패브릭 · 04 | 검은 원목, 중앙에 빛이 드는 콘크리트, 밝은 패브릭을 조합한 기본 디자인 | [재생 화면](docs/images/sori-04.png) |
-| 원목과 패브릭 · 04 읽기 | 양쪽 타일을 밝히고 글자를 진하게 해 곡명과 가사를 읽기 쉬운 화면 | [재생 화면](docs/images/sori-reading.png) |
-| [테마 - 컨템포러리](output/windows/themes/테마%20-%20컨템포러리.soritheme) | 어두운 배경에 밝은 글자와 버튼 테두리를 사용한 화면 | [설정 화면](docs/images/sori-contemporary.png) |
-| [테마 - 하이엔드](output/windows/themes/테마%20-%20하이엔드.soritheme) | 따뜻한 사선 조명과 금속 질감의 재생 막대 | [재생 화면](docs/images/sori-afterglow.png) |
+| [컨템포러리](output/windows/themes/테마%20-%20컨템포러리.soritheme) | 어두운 콘크리트와 원목, 밝은 패브릭 재생 막대, 선명한 버튼 테두리 | [재생](docs/images/sori-contemporary-now.png) · [설정](docs/images/sori-contemporary.png) |
+| [하이엔드](output/windows/themes/테마%20-%20하이엔드.soritheme) | 따뜻한 사선 조명과 금속 질감의 재생 막대 | [재생](docs/images/sori-afterglow.png) |
 
-ZIP에는 위 4종과 바다 정원, 보랏빛 달밤, 원목과 패브릭 배색 예제, 간단한 상단·재생 막대 예제 2종을 합쳐 **테마 파일 9개**가 들어 있습니다. 화면에 표시한 노래는 테스트용 예시입니다. 음원은 포함하지 않습니다.
+![하이엔드 테마를 적용한 Sori 재생 화면](docs/images/sori-afterglow.png)
 
-**이전 테마를 쓰고 있다면** 그대로 사용해도 됩니다. 두 번째 배포본(`v0.4.0-r2`)에서 ‘원목과 패브릭 · 04 대비’는 ‘테마 - 컨템포러리’로, ‘잔광’은 ‘테마 - 하이엔드’로 이름이 바뀌었습니다. 디자인과 실행 파일은 같습니다. 새 파일을 불러오면 기존 테마를 유지하면서 새 이름으로 추가됩니다.
+ZIP에는 **컨템포러리와 하이엔드** 두 가지 테마가 들어 있습니다. 위 화면의 곡명과 가수명은 테스트용 예시입니다. 음원은 포함하지 않습니다.
 
 ## 파일과 개인정보
 
@@ -61,7 +59,7 @@ Windows 11 x64에서 Visual Studio 2022의 **C++를 사용한 데스크톱 개�
 | --- | --- |
 | [src](src) | C++20, Win32, Direct2D와 DirectWrite, Media Foundation과 WASAPI, SQLite |
 | [tests](tests) | 재생, 대기열, 설정 복구, 가사, 테마와 화면 검사 |
-| [output/windows](output/windows) | 실행 파일, 사용법, 테마 작성법과 테마 9개 |
+| [output/windows](output/windows) | 실행 파일, 사용법, 테마 작성법과 테마 2개 |
 | [tools](tools) | 아이콘과 테마 제작용 PowerShell 스크립트 및 C# 보조 코드 |
 
-테마 제작 도구는 선택 사항입니다. `afterglow.ps1`과 `weave-wood.ps1`은 별도로 보관하는 초기 디자인 원본을 사용합니다. 앱 빌드, 자동 검사와 테마 적용에는 저장소에 포함된 파일만 사용합니다.
+앱을 빌드하거나 테마를 적용할 때는 제작 도구가 필요하지 않습니다. 자동 검사는 배포 테마 두 개와 시험 폴더에 만든 임시 데이터를 사용합니다.

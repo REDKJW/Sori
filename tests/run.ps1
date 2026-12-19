@@ -13,6 +13,25 @@ try {
     New-AudioFixture 'c.mp3' 500 1 @('-ar','32000','-q:a','3','-metadata','title=Horizon')
     ffmpeg -loglevel error -f lavfi -i 'color=0x4aaa88:s=120x120' -frames:v 1 (Join-Path $work 'art.png')
     if ($LASTEXITCODE) { throw 'Cover generation failed' }
+
+    # Exercise light/dark inheritance in the isolated run directory.
+    $png = 'data:image/png;base64,' + [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $work 'art.png')))
+    foreach ($base in 'dark','light') {
+        $name = "fixture-$base"
+        $theme = @{
+            version=1; name=$name; base=$base
+            images=@{ background=$png; cover=$png; play=$png }
+        }
+        if ($base -eq 'dark') {
+            $theme.colors=@{ primary='#FFC1A1' }
+            $theme.borders=@{ search=@{ radius=18 } }
+        } else {
+            $theme.colors=@{ text='#16383E' }
+            $theme.borders=@{ play=@{ width=1.5; radius=10 } }
+        }
+        [IO.File]::WriteAllText((Join-Path $work "$name.soritheme"), ($theme | ConvertTo-Json -Depth 5))
+    }
+
     ffmpeg -loglevel error -i (Join-Path $work a.mp3) -i (Join-Path $work art.png) -map 0:a -map 1:v -c copy -id3v2_version 3 (Join-Path $work 'cover.mp3')
     if ($LASTEXITCODE) { throw 'Cover fixture failed' }
     $a = Get-Item (Join-Path $work 'a.mp3')

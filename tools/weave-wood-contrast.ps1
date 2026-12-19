@@ -1,11 +1,10 @@
 #requires -Version 7.3
-# Retain all artwork from 04, including the cover used for tracks without artwork.
-param([string] $Destination = (Join-Path $PSScriptRoot '../output/windows/themes'))
+# Reapply the contrast palette to the packaged artwork in an isolated directory.
+param([string] $Destination = (Join-Path $PSScriptRoot '../tmp/themes'))
 $ErrorActionPreference = 'Stop'
-$source = Join-Path $PSScriptRoot '../output/windows/themes/원목과 패브릭 · 04.soritheme'
+$source = Join-Path $PSScriptRoot '../output/windows/themes/테마 - 컨템포러리.soritheme'
 $theme = Get-Content -LiteralPath $source -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
-if ($theme.name -ne '원목과 패브릭 · 04' -or $theme.version -ne 1) { throw 'Expected the approved Sori 04 theme.' }
-$theme.name = '테마 - 컨템포러리'
+if ($theme.name -ne '테마 - 컨템포러리' -or $theme.version -ne 1) { throw 'Expected the Contemporary theme.' }
 
 # One shared ink palette covers the wall, settings and list rows. The player
 # underlay also fills dialogs. Both textured bars keep their original opacity.

@@ -147,11 +147,12 @@ Bytes themeBytes(const std::string& s) {return Bytes(s.begin(),s.end());}
 Str sample(const Str& name) {
     return (std::filesystem::current_path()/L"output"/L"windows"/L"themes"/(name+L".soritheme")).wstring();
 }
+constexpr wchar_t contemporaryName[]=L"테마 - 컨템포러리";
 void themeTests() {
-    const auto darkPath=sample(L"보랏빛 달밤"),lightPath=sample(L"바다 정원");
+    const auto darkPath=root+L"fixture-dark.soritheme",lightPath=root+L"fixture-light.soritheme";
     auto dark=readThemeFile(darkPath),light=readThemeFile(lightPath);
     auto d=parseTheme(dark),l=parseTheme(light);
-    REQUIRE(d->dark&&!l->dark&&d->name==L"보랏빛 달밤"&&l->name==L"바다 정원");
+    REQUIRE(d->dark&&!l->dark&&d->name==L"fixture-dark"&&l->name==L"fixture-light");
     REQUIRE(d->picture(Part::Background)&&d->picture(Part::Cover)&&l->picture(Part::Play));
     REQUIRE(d->colors.primary==0xffc1a1&&l->colors.text==0x16383e);
     REQUIRE(d->border(Part::Search).radius==18&&l->border(Part::Play).width==1.5f);
@@ -395,7 +396,7 @@ void barTests() {
     REQUIRE(baseInk.text==night.text&&baseInk.sub==0x242424);
     pass("T24 opt-in contrast per label, transparent layers, opacity, hover and explicit override");
 
-    const Str name=L"원목과 패브릭 · 배색 예제",db=root+L"bars.db";
+    const Str name=contemporaryName,db=root+L"bars.db";
     {
         App a;a.init();a.W=1280;a.H=720;a.worker.start(nullptr);
         REQUIRE(a.store.open(db,a.lib));
@@ -406,7 +407,7 @@ void barTests() {
         capture(a,root+L"bars-preview-small.png",1,780,405);
         REQUIRE(a.skin->builtin()&&a.c.text==night.text&&a.savedThemes.empty());
         a.applySelection();
-        REQUIRE(a.skin->name==name&&a.c.text==0xf7f7f3);
+        REQUIRE(a.skin->name==name&&a.c.text==0xfaf9f4);
     }
     App a;a.init();a.W=1280;a.H=720;
     REQUIRE(a.store.open(db,a.lib));a.restoreTheme();
@@ -415,7 +416,8 @@ void barTests() {
     REQUIRE(palette.text==0x191b1a&&palette.sub==0x2a2c2c&&palette.accent==0x223d36);
     REQUIRE(palette.primary==0x222a28&&palette.onPrimary==0xf8f9f4&&palette.rule==0x999b97);
     REQUIRE(palette.field==0xf2f2ef&&palette.faint==0x343635&&palette.danger==0x742e23);
-    REQUIRE(a.skin->header.apply(a.c).text==a.c.text&&a.c.text==0xf7f7f3);
+    REQUIRE(a.skin->header.apply(a.c).text==0xf7f7f3&&a.c.text==0xfaf9f4);
+    REQUIRE(a.skin->border(Part::Chip).width==1.6f&&a.skin->border(Part::Button).width==1.4f);
     for(int i=1;i<=8;++i) {
         auto& t=a.lib.songs[i];t.id=i;t.ms=248000;
         t.title=L"빛이 머문 자리";t.artist=L"한여울";t.album=L"Still Hours";t.fav=true;
@@ -425,7 +427,7 @@ void barTests() {
     a.prefs.volume=62;a.go(Page::Now);
     capture(a,root+L"bars-now.png",1);
     capture(a,root+L"bars-now-150.png",1.5f);
-    REQUIRE(a.c.text==0xf7f7f3&&a.q.pos==97000&&a.prefs.volume==62);
+    REQUIRE(a.c.text==0xfaf9f4&&a.q.pos==97000&&a.prefs.volume==62);
     a.theme(minimal);
     REQUIRE(a.skin->player.apply(a.c).text==day.text&&a.c.primary==day.primary);
     pass("T25 mixed bar theme preview, apply, reopen, controls, two scales and isolated theme switch");
@@ -507,7 +509,7 @@ void playbackTests() {
         a.go(Page::Themes);a.key(VK_DOWN,false,false);a.applySelection();
         REQUIRE(a.skin->name==lightName&&a.q.pos==74000);
         a.go(Page::Playback);capture(a,root+L"controls-light-150.png",1.5f);
-        a.theme(parseTheme(readThemeFile(sample(L"원목과 패브릭 · 배색 예제"))));
+        a.theme(parseTheme(readThemeFile(sample(contemporaryName))));
         capture(a,root+L"controls-themed.png",1);
         a.back();a.back();REQUIRE(a.v.page==Page::Music);
         pass("T26 independent arrows, numeric validation/cancel, timeline, buttons, focus, volume and bounds");
@@ -595,7 +597,7 @@ void uiTests() {
     REQUIRE(a.q.current()==1);
     pass("T04 fast A/B switching on WASAPI, newest request wins");
     a.go(Page::Settings);a.go(Page::Themes);
-    for(auto name:{L"보랏빛 달밤",highEndName,L"원목과 패브릭 · 배색 예제"}) {
+    for(auto name:{contemporaryName,highEndName,contemporaryName}) {
         a.previewThemeFile(sample(name));
         waitFor([&]{pump();return !a.themeBusy;});
         auto pos=a.q.pos;
@@ -672,7 +674,7 @@ void uiTests() {
     a.covers[4]=cover(a.lib.songs.at(4),120);
     capture(a,root+L"library.png",1);
     capture(a,root+L"compact.png",1.5f);
-    a.theme(parseTheme(readThemeFile(sample(L"보랏빛 달밤"))));
+    a.theme(parseTheme(readThemeFile(sample(highEndName))));
     capture(a,root+L"library-themed.png",1);
     a.theme();
     a.v.page=Page::Now;a.rebuild(true);a.lib.songs.at(1).lyrics=root+L"song.lrc";
