@@ -167,7 +167,7 @@ LRESULT CALLBACK windowProc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp) {
         }
         case WM_LBUTTONDOWN:case WM_LBUTTONUP:case WM_LBUTTONDBLCLK:case WM_RBUTTONUP:
             a.mouse(m,GET_X_LPARAM(lp)/a.scale,GET_Y_LPARAM(lp)/a.scale);return 0;
-        case WM_CAPTURECHANGED: a.pressed=-1; a.drag=0; return 0;
+        case WM_CAPTURECHANGED: a.pressed=-1; a.drag=0; a.backgroundPress.reset();return 0;
         case WM_SETCURSOR:
             if(LOWORD(lp)==HTCLIENT&&a.which(a.mouseX,a.mouseY)>=0) {SetCursor(LoadCursorW(nullptr,IDC_HAND));return TRUE;}
             break;

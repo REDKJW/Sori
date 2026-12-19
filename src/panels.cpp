@@ -5,7 +5,7 @@ void App::lyricsPanel(Box b) {
     bool timed=!words.times.empty();
     bool paragraph=prefs.paragraph&&timed;
     auto t=song();
-    text(L"가사",{b.x,b.y,55,35},18,c.text,700);
+    nowContent.push_back(measuredText(L"가사",{b.x,b.y,55,35},18,c.text,700));
     if(timed) {
         if(!follow) button({b.x+b.w-214,b.y,116,34},L"현재 가사로",[this]{follow=true;},2);
         button({b.x+b.w-92,b.y,92,34},paragraph?L"전체 보기":L"현재 문단",[this]{
@@ -14,8 +14,8 @@ void App::lyricsPanel(Box b) {
     }
     Box body{b.x,b.y+45,b.w,b.h-92};
     if(words.lines.empty()) {
-        text(lyricError.empty()?L"이 곡의 LRC 또는 TXT 파일을 연결하세요.":lyricError,body,15,
-             lyricError.empty()?c.sub:c.danger,400,0,true);
+        measuredText(lyricError.empty()?L"이 곡의 LRC 또는 TXT 파일을 연결하세요.":lyricError,body,15,
+                     lyricError.empty()?c.sub:c.danger,400,&nowContent);
     } else {
         Id active=words.current(q.pos);
         if(lastWidth!=body.w||lyricHeights.size()!=words.lines.size()) {
@@ -47,11 +47,14 @@ void App::lyricsPanel(Box b) {
                 else panel(Part::Lyric,lineBox,c.hover,8,l.ms>=0&&lineBox.has(mouseX,mouseY)?1.f:0.f);
                 text(l.text,{body.x+16,top,body.w-34,h},17,current?c.primary:c.sub,current?700:400,0,true);
                 float lo=max(top,body.y),hi=min(top+h,body.y+body.h);
-                if(l.ms>=0) hit({body.x,lo,body.w-2,hi-lo},clockText(l.ms)+L"로 이동",[this,ms=l.ms]{seek(ms);});
+                Box row{body.x,lo,body.w-2,hi-lo};
+                if(l.ms>=0) hit(row,clockText(l.ms)+L"로 이동",[this,ms=l.ms]{seek(ms);});
+                else nowContent.push_back(row);
             }
             top+=h;
         }
-        if(paragraph&&follow&&active<0) text(L"첫 가사를 기다리는 중",body,15,c.faint,400,1);
+        if(paragraph&&follow&&active<0)
+            nowContent.push_back(measuredText(L"첫 가사를 기다리는 중",body,15,c.faint,400,nullptr,1));
         unclip();
         if(!paragraph||!follow) scrollBar(body.y,body.y+body.h,lyricScroll,lyricMax,4);
     }
@@ -69,6 +72,8 @@ void App::now() {
         empty(L"선택한 곡이 없습니다",L"보관함에서 곡을 두 번 눌러 재생하세요.",L"보관함 열기",[this]{go(Page::Music);});
         return;
     }
+    const float contentTop=(H<535?51.f:64.f)+(store.writable()?0:24);
+    nowBody={0,contentTop,W,barY-contentTop};
     bool wordsOpen=!t->lyrics.empty();
     float split=wordsOpen?W*.55f:W-pad;
     float room=split-pad;
@@ -76,12 +81,14 @@ void App::now() {
     float mid=(bottom+y)/2;
     float left=wordsOpen?pad:pad+max(0.f,(room-side-425)/2);
     loadArt(t->id);
-    art({left,mid-side/2,side,side},t->id,covers.contains(t->id)?covers.at(t->id):Art{});
+    Box coverBox{left,mid-side/2,side,side};
+    nowContent.push_back(coverBox);
+    art(coverBox,t->id,covers.contains(t->id)?covers.at(t->id):Art{});
     float x=left+side+(room>620?38:21);
     float w=split-x-(wordsOpen?14:0);
     int titleSize=w>320?32:w>218?25:20;
     float dy=mid-(wordsOpen?96.f:116.f);
-    text(L"MP3    /    "+clockText(t->ms),{x,dy,w,23},13,c.faint,700);
+    nowContent.push_back(measuredText(L"MP3    /    "+clockText(t->ms),{x,dy,w,23},13,c.faint,700));
     Str display=t->title;
     while(titleSize>18 && height(display,w,titleSize)>78) --titleSize;
     if(height(display,w,titleSize)>78) {
@@ -94,11 +101,10 @@ void App::now() {
         if(low&&IS_HIGH_SURROGATE(display[low-1])) --low;
         display=display.substr(0,low)+L"…";
     }
-    text(display,{x,dy+30,w,78},titleSize,c.text,700,0,true);
-    hit({x,dy+30,w,78},t->title,[this,title=t->title]{show(title);});
-    text(t->artistName(),{x,dy+114,w,26},17,c.accent,700);
-    text(t->albumName(),{x,dy+145,w,26},15,c.sub);
-    hit({x,dy+145,w,26},L"앨범 열기",[this,s=t->albumName()]{albumPage(s);});
+    measuredText(display,{x,dy+30,w,78},titleSize,c.text,700,&nowContent);
+    nowContent.push_back(measuredText(t->artistName(),{x,dy+114,w,26},17,c.accent,700));
+    auto album=measuredText(t->albumName(),{x,dy+145,w,26},15,c.sub);
+    hit(album,L"앨범 열기",[this,s=t->albumName()]{albumPage(s);});
     glyph({x-7,dy+177,37,36},t->fav?0xe735:0xe734,L"즐겨찾기",[this,id=t->id]{favorite(id);},t->fav,20,Part::Favorite);
     if(!wordsOpen) button({x+42,dy+177,min(w-42,160.f),36},L"가사 파일 연결",[this]{attachLyrics();},2);
     if(wordsOpen) {
@@ -107,7 +113,7 @@ void App::now() {
         lyricsPanel({split+gap,y,W-split-gap-pad,bottom-y});
     }
     if(!problem.empty()) {
-        text(problem,{pad,barY-34,W-2*pad-102,31},13,c.danger,700);
+        nowContent.push_back(measuredText(problem,{pad,barY-34,W-2*pad-102,31},13,c.danger,700));
         button({W-pad-95,barY-37,95,32},deviceLost?L"장치 선택":L"다시 시도",[this]{if(deviceLost)pickDevice();else toggle();});
     }
 }
@@ -166,7 +172,7 @@ void App::settings() {
     card(L"로컬 보관함",store.writable()?L"자동 저장 중  ·  원본 음원과 가사는 변경하지 않습니다.":L"임시 모드  ·  기존 데이터는 보호됩니다.",0xe8f1);
     if(store.writable()) button(action(),L"다시 저장",[this]{if(save(Store::All))note(L"저장했습니다.");});
     y+=step;
-    if(barY-y>34) text(L"Sori   0.4.0     ·     Windows x64     ·     로컬 MP3 플레이어",{x+3,y,w,34},13,c.faint);
+    if(barY-y>34) text(L"Sori   0.5.0     ·     Windows x64     ·     로컬 MP3 플레이어",{x+3,y,w,34},13,c.faint);
 }
 void App::inputLayer() {
     hits.clear();
@@ -189,7 +195,7 @@ void App::inputLayer() {
     button({x+321,y+154,90,40},L"저장",[this]{closeInput(true);},1);
 }
 void App::draw() {
-    hits.clear();
+    hits.clear(); nowBody={}; nowContent.clear();
     rt->Clear(rgb(c.bg));
     picture(Part::Background,{0,0,W,H},0,skin->backgroundOpacity);
     outline(Part::Background,{0,0,W,H});
@@ -218,7 +224,7 @@ void App::draw() {
     if(modal) inputLayer();
     if(focus>=0&&focus<int(hits.size())) edge(hits[focus].box.inset(1),c.accent,5,2);
     int k=which(mouseX,mouseY);
-    if(!drag&&k>=0&&!hits[k].label.empty()&&hoverSince&&GetTickCount64()-hoverSince>=600) {
+    if(!drag&&k>=0&&hits[k].tooltip&&!hits[k].label.empty()&&hoverSince&&GetTickCount64()-hoverSince>=600) {
         auto& s=hits[k].label;
         float width=min(W-40,32+s.size()*13.f);
         float x=clamp(mouseX-width/2,10.f,W-width-10),y=mouseY>48?mouseY-42:mouseY+24;

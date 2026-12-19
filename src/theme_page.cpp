@@ -57,7 +57,10 @@ void App::requestTheme(const Str& path,const Str& stored) {
                 themeError=error;
             } else {
                 candidate=result;
-                if(stored.empty()) pendingTheme=move(bytes);
+                const bool loaded=stored.empty()&&
+                    std::find(savedThemes.begin(),savedThemes.end(),result->name)!=savedThemes.end();
+                if(stored.empty()&&(!loaded||store.themeData(result->name)!=bytes))
+                    pendingTheme=move(bytes);
                 else pendingTheme={};
                 pictures.clear();
             }
@@ -71,14 +74,14 @@ void App::applySelection() {
     if(!importing&&candidate->name==skin->name) return;
     Str key=candidate->builtin()?L"":candidate->name;
     bool replace=importing&&std::find(savedThemes.begin(),savedThemes.end(),key)!=savedThemes.end();
-    if(replace && !confirm(L"이름이 같은 테마가 있습니다. ‘"+key+L"’을 새 테마로 교체할까요?",L"테마 교체")) return;
+    // The preview already identifies a replacement and asks for an explicit click.
     auto next=prefs; next.dark=candidate->dark;
     if(store.writable()&&!store.applyTheme(next,key,pendingTheme)) {
         themeError=L"테마를 저장하지 못했습니다. 기존 테마를 유지합니다.";refresh();return;
     }
     if(importing&&!replace&&store.writable()) savedThemes.push_back(key);
     prefs.dark=next.dark;
-    theme(candidate);pendingTheme={};themeError.clear();focus=-1;
+    theme(candidate);pendingTheme={};themeError.clear();focus=-1;hoverSince=0;
     if(importing&&store.writable()) {
         int index=int(std::find(savedThemes.begin(),savedThemes.end(),key)-savedThemes.begin())+2;
         themeFirst=max(0,index-themeRows()+1);
@@ -188,7 +191,7 @@ void App::themePage() {
         text(name,{x+47,b.y,left-90,tight?b.h:35.f},14,c.text,700);
         if(!tight) text(i<2?L"기본 제공":L"가져온 테마",{x+47,b.y+30,left-78,22},12,c.sub);
         if(active) icon(0xe73e,{x+left-40,b.y,32,b.h},17,c.primary);
-        hit(b,name,[this,i]{chooseTheme(i);});
+        hit(b,name,[this,i]{chooseTheme(i);}).tooltip=false;
     }
     if(n>rows) {
         glyph({x,bottom+5,36,32},0xe70e,L"이전 테마",[this]{themeFirst=max(0,themeFirst-1);refresh();});
@@ -202,14 +205,13 @@ void App::themePage() {
     bool replace=importing&&std::find(savedThemes.begin(),savedThemes.end(),candidate->name)!=savedThemes.end();
     auto status=themeBusy?L"읽는 중…":active?L"사용 중":L"미리보기";
     text(candidate->name,{right,y-1,wide-99,30},17,c.text,700);
-    if(candidate->name.size()>18) hit({right,y-1,wide-99,30},candidate->name,[this]{show(candidate->name);});
     text(status,{right+wide-98,y-1,98,30},13,c.accent,700,2);
     float previewTop=y+(tight?31:39);
-    themePreview({right,previewTop,wide,bottom-previewTop});
     float cy=end-(tight?33.f:38.f),ch=tight?33.f:38.f;
+    float extra=themeError.empty()?0:max(0.f,min(62.f,height(themeError,wide-122,13))-ch);
+    themePreview({right,previewTop,wide,bottom-previewTop-extra});
     if(!themeError.empty()) {
-        text(themeError,{right,cy,wide-122,ch},13,c.danger,700);
-        hit({right,cy,wide-122,ch},themeError,[this]{show(themeError,MB_ICONWARNING);});
+        text(themeError,{right,cy-extra,wide-122,ch+extra},13,c.danger,700,0,true);
         button({right+wide-112,cy,112,ch},L"닫기",[this]{themeError.clear();refresh();});
     } else if(!themeBusy) {
         if(!active&&!importing&&!candidate->builtin()) {
@@ -224,6 +226,7 @@ void App::themePage() {
             text(L"테마 파일을 이 창에 끌어놓을 수 있습니다.",{right,cy,wide-118,ch},13,c.sub);
             button({right+wide-110,cy,110,ch},L"설정으로",[this]{if(history.empty()||history.back().page!=Page::Settings) go(Page::Settings);else back();});
         } else {
+            if(replace) text(L"같은 이름의 저장된 테마를 교체합니다.",{right,cy,wide-232,ch},13,c.sub);
             button({right+wide-220,cy,83,ch},L"취소",[this]{leaveThemes();candidate=skin;focus=-1;refresh();});
             button({right+wide-126,cy,126,ch},replace?L"교체 적용":L"테마 적용",[this]{applySelection();},1);
         }

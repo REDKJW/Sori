@@ -58,8 +58,9 @@ Theme BarPaint::at(Box target,bool tabHover) const {
     }
     return result;
 }
-void App::hit(Box b,Str label,Fn fn,Id row,int sliderType) {
+Hit& App::hit(Box b,Str label,Fn fn,Id row,int sliderType) {
     hits.push_back({b,move(label),move(fn),row,sliderType});
+    return hits.back();
 }
 void App::button(Box b,Str label,Fn fn,int mode,wchar_t code) {
     bool hover=b.has(mouseX,mouseY);
@@ -71,7 +72,7 @@ void App::button(Box b,Str label,Fn fn,int mode,wchar_t code) {
     outline(part,b,8);
     if(code) icon(code,{b.x+10,b.y,20,b.h},15,fg);
     text(label,{b.x+(code?23:0),b.y,b.w-(code?23:0),b.h},14,fg,mode==3?400:700,1);
-    hit(b,label,move(fn));
+    hit(b,label,move(fn)).tooltip=false;
 }
 void App::glyph(Box b,wchar_t code,Str label,Fn fn,bool active,int size,Part part,const BarPaint* bar) {
     const auto ink=bar?bar->at(b):c;
@@ -103,7 +104,7 @@ void App::header() {
         outline(Part::Tab,b.inset(5),8);
         text(name,b,15,active?ink.text:ink.sub,active?700:400,1);
         if(active) fill({x+15,h-3,width-30,3},ink.accent,2);
-        hit(b,name,[this,page]{go(page);}); x+=width+4;
+        hit(b,name,[this,page]{go(page);}).tooltip=false; x+=width+4;
     };
     auto p=v.page;
     tab(85,L"보관함",Page::Music,p==Page::Music||p==Page::Favorites||p==Page::Album||p==Page::Albums);
@@ -167,9 +168,14 @@ void App::controls() {
     if(state==Paused) sub=deviceLost?L"출력 장치 확인":L"일시정지";
     float tx=pad+dim+13;
     Box nameBox{tx,y-26,start-tx-6,26},subBox{tx,y+1,start-tx-6,22};
-    text(title,nameBox,15,bar.at(nameBox).text,700);
-    text(sub,subBox,13,state==Failure?ink.danger:bar.at(subBox).sub);
-    hit({pad,y-dim/2,start-pad-5,dim},title,[this]{go(Page::Now);});
+    auto nameArea=measuredText(title,nameBox,15,bar.at(nameBox).text,700);
+    auto subArea=measuredText(sub,subBox,13,state==Failure?ink.danger:bar.at(subBox).sub);
+    if(v.page!=Page::Now) {
+        auto open=[this]{go(Page::Now);};
+        hit(sleeve,L"재생 중 화면 열기",open);
+        hit(nameArea,title,open).tooltip=false;
+        hit(subArea,sub,open).tooltip=false;
+    }
     bool tight=W<930;
     float step=tight?31.f:39.f;
     float x=start;
@@ -376,10 +382,14 @@ void App::lines() {
         if(playing) wave(artist-32,mid,.59f,c.primary);
         text(t.artistName(),{artist,top,album-artist-16,rowH},14,c.sub);
         float lo=max(listY,top),high=min(barY,top+rowH);
-        hit({pad,lo,width,high-lo},t.title,[this,id=r.id]{select(id,GetKeyState(VK_CONTROL)<0,GetKeyState(VK_SHIFT)<0);},r.id);
-        Box alb{album,top,star-album-4,rowH};
-        text(t.albumName(),alb,14,alb.has(mouseX,mouseY)?c.accent:c.sub);
-        hit({album,lo,alb.w,high-lo},L"앨범 열기  ·  "+t.albumName(),[this,s=t.albumName()]{albumPage(s);});
+        hit({pad,lo,width,high-lo},t.title,[this,id=r.id]{select(id,GetKeyState(VK_CONTROL)<0,GetKeyState(VK_SHIFT)<0);},r.id).tooltip=false;
+        Box alb=measuredText(t.albumName(),{album,top,star-album-4,rowH},14,c.sub);
+        float linkTop=max(lo,alb.y),linkEnd=min(high,alb.y+alb.h);
+        if(linkEnd>linkTop) {
+            Box link{alb.x,linkTop,alb.w,linkEnd-linkTop};
+            if(link.has(mouseX,mouseY)) fill({link.x,linkEnd-1,link.w,1},c.accent);
+            hit(link,L"앨범 열기  ·  "+t.albumName(),[this,s=t.albumName()]{albumPage(s);});
+        }
         if(!t.fav||!picture(Part::Favorite,{star+10,mid-10,20,20}))
             icon(t.fav?0xe735:0xe734,{star,top,41,rowH},18,t.fav?c.primary:c.faint);
         outline(Part::Favorite,{star+3,mid-17,34,34},7);

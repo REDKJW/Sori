@@ -428,6 +428,12 @@ void barTests() {
     capture(a,root+L"bars-now.png",1);
     capture(a,root+L"bars-now-150.png",1.5f);
     REQUIRE(a.c.text==0xfaf9f4&&a.q.pos==97000&&a.prefs.volume==62);
+    a.go(Page::Settings);
+    capture(a,root+L"contemporary-settings.png",1,1098,714);
+    a.go(Page::Playback);
+    capture(a,root+L"contemporary-playback.png",1);
+    a.back();a.back();
+    REQUIRE(a.v.page==Page::Now&&a.q.pos==97000);
     a.theme(minimal);
     REQUIRE(a.skin->player.apply(a.c).text==day.text&&a.c.primary==day.primary);
     pass("T25 mixed bar theme preview, apply, reopen, controls, two scales and isolated theme switch");
@@ -577,6 +583,101 @@ void playbackTests() {
     }
     pass("T29 version 1 settings, rollback on quota, retry and intact library");
 }
+void clickTests() {
+    const Str db=root+L"clicks.db";
+    {
+        App a;a.init();a.W=1280;a.H=720;a.worker.start(nullptr);
+        REQUIRE(a.store.open(db,a.lib));
+        auto click=[&](float x,float y) {
+            a.mouse(WM_LBUTTONDOWN,x,y);a.mouse(WM_LBUTTONUP,x,y);
+        };
+        auto byName=[&](const Str& label) {
+            auto it=std::find_if(a.hits.begin(),a.hits.end(),[&](const Hit& h){return h.label==label;});
+            if(it==a.hits.end()) throw std::runtime_error("Missing action");
+            auto b=it->box;click(b.x+b.w/2,b.y+b.h/2);
+        };
+        auto pump=[&]{a.worker.process();a.tick();};
+        a.go(Page::Now);capture(a,root+L"click-empty.png",1);
+        REQUIRE(!a.backgroundAt(15,300));click(15,300);
+        REQUIRE(a.state==App::Stopped&&!a.q.current());
+        auto t=inspect(root+L"a.mp3");t.id=1;t.title=L"별";t.album=L"밤";t.artist=L"하늘";
+        a.lib.songs[1]=t;a.covers[1]={};a.q.start({{1,1}},0);a.state=App::Paused;a.q.pos=12000;
+        a.prefs.muted=true;
+        capture(a,root+L"click-now.png",1);
+        REQUIRE(a.which(700,297)<0&&!a.backgroundAt(700,297)&&a.backgroundAt(741,297));
+        REQUIRE(!a.backgroundAt(692,241)&&a.backgroundAt(900,241));
+        REQUIRE(!a.backgroundAt(692,355)&&a.backgroundAt(800,355));
+        REQUIRE(!a.backgroundAt(400,300)&&!a.backgroundAt(10,30)&&!a.backgroundAt(1100,670));
+        REQUIRE(a.backgroundAt(751,386)&&a.which(692,386)>=0);
+        click(700,297);click(400,300);click(692,355);
+        REQUIRE(a.state==App::Paused&&a.q.pos==12000&&a.focus==-1&&a.notice.empty());
+        a.mouse(WM_LBUTTONDOWN,741,297);a.mouse(WM_MOUSEMOVE,821,297);a.mouse(WM_LBUTTONUP,741,297);
+        a.mouse(WM_LBUTTONDOWN,741,297);a.mouse(WM_LBUTTONUP,700,297);
+        a.mouse(WM_RBUTTONUP,741,297);
+        REQUIRE(a.state==App::Paused&&a.q.pos==12000);
+        click(741,297);waitFor([&]{pump();return a.state==App::Playing&&a.q.pos>12100;});
+        click(700,297);REQUIRE(a.state==App::Playing);
+        click(751,386);REQUIRE(a.state==App::Paused&&a.q.pos>=12100);
+        Id pausedAt=a.q.pos;
+        a.mouse(WM_LBUTTONDBLCLK,751,386);a.mouse(WM_LBUTTONUP,751,386);
+        REQUIRE(a.state==App::Paused&&a.q.pos==pausedAt);
+        click(29,210);waitFor([&]{pump();return a.state==App::Playing&&a.q.pos>pausedAt+80;});
+        click(29,210);REQUIRE(a.state==App::Paused);
+        click(692,386);REQUIRE(a.v.page==Page::Album&&a.v.album==L"밤");
+        a.back();REQUIRE(a.v.page==Page::Now);
+        a.song()->title=L"별이 머무는 시간\n별";
+        capture(a,root+L"click-wrapped.png",1);
+        REQUIRE(!a.backgroundAt(805,280)&&a.backgroundAt(805,316)&&!a.backgroundAt(694,316));
+        a.song()->title=L"별";
+        capture(a,root+L"click-150.png",1.5f);
+        auto album=std::find_if(a.hits.begin(),a.hits.end(),[](const Hit& h){return h.label==L"앨범 열기";});
+        REQUIRE(album!=a.hits.end()&&album->box.w<25&&a.backgroundAt(album->box.x+40,album->box.y+10));
+        capture(a,root+L"click-min.png",1,780,405);
+        REQUIRE(a.backgroundAt(755,80)&&a.backgroundAt(43,206)&&!a.backgroundAt(75,206));
+        pass("T30 text and blank clicks, wrapped title, album link, scale, drag and muted playback pause/resume");
+
+        a.song()->lyrics=root+L"song.lrc";a.words=parseLyrics(a.song()->lyrics,0);a.q.pos=19000;
+        capture(a,root+L"click-lyrics.png",1);
+        REQUIRE(!a.backgroundAt(780,152)&&a.backgroundAt(815,471));
+        byName(L"0:20로 이동");
+        REQUIRE(a.state==App::Paused&&a.q.pos==20000);
+        click(815,471);REQUIRE(a.sounding());
+        click(815,471);REQUIRE(a.state==App::Paused&&a.q.pos==20000);
+        a.modal=true;REQUIRE(!a.backgroundAt(10,210));a.modal=false;
+        a.go(Page::Playback);capture(a,root+L"click-settings.png",1);
+        REQUIRE(!a.backgroundAt(15,300));byName(L"정지");REQUIRE(a.prefs.playback.stopOnBlank);
+        capture(a,root+L"click-settings-min.png",1,780,405);
+        a.back();capture(a,root+L"click-stop.png",1);
+        click(15,300);waitFor([&]{pump();return a.state==App::Playing&&a.q.pos>20000;});
+        click(15,300);REQUIRE(a.state==App::Stopped&&a.q.pos==0);
+        click(15,300);waitFor([&]{pump();return a.state==App::Playing&&a.q.pos>50;});
+        REQUIRE(a.q.pos<1000);a.stop();
+        pass("T31 lyric seek, modal exclusion and click-to-stop with restart from zero");
+
+        const auto file=root+L"repeat.soritheme";
+        const std::string first=R"({"version":1,"name":"A theme with a longer title","base":"dark"})";
+        const std::string second=R"({"version":1,"name":"A theme with a longer title","base":"light"})";
+        a.go(Page::Themes);
+        auto preview=[&](const std::string& data) {
+            create(L"repeat.soritheme",data);a.previewThemeFile(file);
+            waitFor([&]{pump();return !a.themeBusy;});
+            REQUIRE(a.themeError.empty());
+        };
+        preview(first);capture(a,root+L"click-import.png",1);
+        REQUIRE(a.which(550,157)<0);click(550,157);
+        byName(L"테마 적용");REQUIRE(!a.hoverSince&&a.savedThemes.size()==1);
+        preview(first);REQUIRE(a.pendingTheme.empty()&&a.candidate->name==a.skin->name);
+        preview(second);capture(a,root+L"click-replace.png",1,780,405);
+        REQUIRE(a.skin->dark&&a.store.themeData(a.skin->name)==themeBytes(first));
+        byName(L"취소");REQUIRE(a.pendingTheme.empty()&&a.skin->dark);
+        preview(second);capture(a,root+L"click-replace-wide.png",1);
+        byName(L"교체 적용");
+        REQUIRE(!a.skin->dark&&a.savedThemes.size()==1&&a.pendingTheme.empty()&&a.notice.empty());
+        REQUIRE(a.store.themeData(a.skin->name)==themeBytes(second));
+    }
+    Store s;Library lib;REQUIRE(s.open(db,lib)&&lib.prefs.playback.stopOnBlank&&!lib.prefs.dark);
+    pass("T32 theme title, identical reimport, inline replacement, cancellation and persisted click setting");
+}
 void uiTests() {
     App a; a.init(); a.W=1280; a.H=720;
     a.worker.start(nullptr);
@@ -697,7 +798,7 @@ int wmain(int argc,wchar_t** argv) {
     int result=0;
     try {
         if(argc>2) checkpoint();
-        database();queueTests();fileTests();themeTests();afterglowTests();barTests();playbackTests();uiTests();
+        database();queueTests();fileTests();themeTests();afterglowTests();barTests();playbackTests();clickTests();uiTests();
     } catch(Error& e) {
         char msg[1024]{};
         WideCharToMultiByte(CP_UTF8,0,e.why.c_str(),-1,msg,1024,nullptr,nullptr);

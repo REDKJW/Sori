@@ -1,10 +1,16 @@
 # Sori · Windows용 로컬 MP3 플레이어
 
-PC에 저장한 MP3를 듣고, 노래에 맞춰 가사를 보며, 재생 순서와 화면을 취향에 맞게 바꿀 수 있습니다. Windows 11 x64용 시범판 **0.4.0**입니다.
+PC에 저장한 MP3를 듣고, 노래에 맞춰 가사를 보며, 재생 순서와 화면을 취향에 맞게 바꿀 수 있습니다. Windows 11 x64용 시범판 **0.5.0**입니다.
 
-**[Windows용 ZIP 다운로드](https://github.com/REDKJW/Sori/releases/download/v0.4.0-r3/Sori-0.4.0-win-x64.zip)** · [릴리스와 SHA-256](https://github.com/REDKJW/Sori/releases/tag/v0.4.0-r3) · [사용법과 단축키](output/windows/사용법.md) · [테마 만들기](output/windows/테마_작성법.md)
+**[Windows용 ZIP 다운로드](https://github.com/REDKJW/Sori/releases/download/v0.5.0/Sori-0.5.0-win-x64.zip)** · [릴리스와 SHA-256](https://github.com/REDKJW/Sori/releases/tag/v0.5.0) · [사용법과 단축키](output/windows/사용법.md) · [테마 만들기](output/windows/테마_작성법.md)
 
 ![컨템포러리 테마를 적용한 Sori 재생 화면](docs/images/sori-contemporary-now.png)
+
+## 0.5.0에서 달라진 점
+
+- **여백을 클릭해 재생을 제어하세요.** 재생 중 화면에서 곡 제목 옆이나 가사 아래의 빈 곳을 클릭하면 일시정지하고, 다시 클릭하면 이어서 재생합니다. [재생 동작 설정](docs/images/playback-050.png)에서 **재생 화면 여백 클릭 → 정지**를 고르면 다음 재생은 곡 처음부터 시작합니다.
+- **곡 제목과 가수 이름을 눌러도 팝업이 뜨지 않습니다.** 앨범 이름을 누르면 앨범이 열리고, 시간이 표시된 가사 줄을 누르면 그 위치로 이동합니다.
+- **같은 이름의 테마를 미리보기에서 교체할 수 있습니다.** 내용이 같으면 저장된 테마를 그대로 사용합니다. 내용이 다르면 **교체 적용**을 누르는 즉시 저장본이 바뀝니다.
 
 ## 첫 곡 듣기
 
@@ -26,7 +32,7 @@ PC에 저장한 MP3를 듣고, 노래에 맞춰 가사를 보며, 재생 순서�
 
 | 테마 | 화면 특징 | 미리보기 |
 | --- | --- | --- |
-| [컨템포러리](output/windows/themes/테마%20-%20컨템포러리.soritheme) | 어두운 콘크리트와 원목, 밝은 패브릭 재생 막대, 선명한 버튼 테두리 | [재생](docs/images/sori-contemporary-now.png) · [설정](docs/images/sori-contemporary.png) |
+| [컨템포러리](output/windows/themes/테마%20-%20컨템포러리.soritheme) | 어두운 콘크리트와 원목, 밝은 패브릭 재생 막대, 선명한 버튼 테두리 | [재생](docs/images/sori-contemporary-now.png) · [설정](docs/images/settings-050.png) |
 | [하이엔드](output/windows/themes/테마%20-%20하이엔드.soritheme) | 따뜻한 사선 조명과 금속 질감의 재생 막대 | [재생](docs/images/sori-afterglow.png) |
 
 ![하이엔드 테마를 적용한 Sori 재생 화면](docs/images/sori-afterglow.png)

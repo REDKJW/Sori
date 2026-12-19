@@ -54,8 +54,9 @@ void App::playbackPage() {
     const float gap=compact?7.f:12.f;
     float y=top+(compact?46.f:62.f);
     float space=barY-y-(compact?10:24);
-    bool hints=space>=292;
-    float height=min(117.f,(space-2*gap-(hints?40:0))/3);
+    bool hints=space>=338;
+    float clickHeight=space>=292?62.f:42.f;
+    float height=min(117.f,(space-3*gap-clickHeight-(hints?36:0))/3);
     float width=(w-gap)/2;
     bool narrow=width<405;
     float side=narrow?34.f:38.f,field=narrow?77.f:91.f;
@@ -97,9 +98,26 @@ void App::playbackPage() {
         hit(value,Str(option.title)+L" 직접 입력",[this,option]{editNumber(option);});
         step(start+side+field+10,1);
     }
+    float clickY=y+3*(height+gap);
+    panel(Part::Card,{x,clickY,w,clickHeight},c.hover,11);
+    icon(0xe962,{x+(narrow?5.f:12.f),clickY,36,clickHeight},20,c.accent);
+    float titleX=x+(narrow?44:60);
+    text(L"재생 화면 여백 클릭",{titleX,clickY,153,clickHeight},15,c.text,700);
+    text(opt.stopOnBlank?L"다시 누르면 처음부터 재생합니다.":L"다시 누르면 멈춘 위치에서 이어 듣습니다.",
+         {titleX+165,clickY,x+w-252-titleX-165,clickHeight},13,c.sub);
+    auto choose=[&](bool reset) {
+        float h=min(36.f,clickHeight-8);
+        button({x+w-(reset?124:237),clickY+(clickHeight-h)/2,106,h},
+               reset?L"정지":L"일시정지",[this,reset]{
+            auto next=prefs.playback;
+            next.stopOnBlank=reset;
+            setPlayback(next);
+        },opt.stopOnBlank==reset?1:0);
+    };
+    choose(false);choose(true);
     if(hints) {
         text(L"값을 누르면 직접 입력할 수 있습니다. 위아래 키는 ‘재생 중’ 화면에서만 바뀝니다.",
-             {x+2,y+3*height+2*gap+10,w-4,29},13,c.sub);
+             {x+2,clickY+clickHeight+6,w-4,29},13,c.sub);
     }
 }
 }

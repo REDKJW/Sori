@@ -211,6 +211,7 @@ void App::prepare(bool autoNext) {
     refresh();
 }
 void App::changed(bool play,bool autoNext,bool paused) {
+    backgroundPress.reset();
     if(drag==1) {drag=0; pressed=-1; ReleaseCapture();}
     player.stop(); state=paused&&song()?Paused:Stopped; problem.clear();
     if(!autoNext) failed.clear();

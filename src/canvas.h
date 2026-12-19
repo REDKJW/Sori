@@ -148,6 +148,39 @@ struct Canvas {
         if(!str.empty()&&b.w>0&&b.h>0)
             rt->DrawText(str.data(),UINT32(str.size()),font(size,weight,align,wrap),b.rect(),pen(col),D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
+    // Use the layout that draws the label for its input bounds as well. A short
+    // second line must not claim all the space to the right of its last glyph.
+    Box measuredText(const Str& str,Box b,int size,Color col,int weight=400,
+                     vector<Box>* lines=nullptr,int align=0) {
+        if(str.empty()||b.w<=0||b.h<=0) return {};
+        ComPtr<IDWriteTextLayout> layout;
+        if(FAILED(writer->CreateTextLayout(str.data(),UINT32(str.size()),font(size,weight,align,lines!=nullptr),
+                                           b.w,b.h,&layout))) {
+            text(str,b,size,col,weight,align,lines!=nullptr);
+            if(lines) lines->push_back(b);
+            return b;
+        }
+        rt->DrawTextLayout({b.x,b.y},layout.Get(),pen(col),D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        auto clipped=[&](float x,float y,float w,float h) {
+            float l=max(x,b.x),top=max(y,b.y);
+            return Box{l,top,max(0.f,min(b.x+b.w,x+w)-l),max(0.f,min(b.y+b.h,y+h)-top)};
+        };
+        DWRITE_TEXT_METRICS m{};
+        layout->GetMetrics(&m);
+        Box bounds=clipped(b.x+m.left,b.y+m.top,m.width,m.height);
+        if(lines) {
+            std::array<DWRITE_HIT_TEST_METRICS,16> ranges{};
+            UINT32 count=0;
+            if(SUCCEEDED(layout->HitTestTextRange(0,UINT32(str.size()),b.x,b.y,
+                                                 ranges.data(),UINT32(ranges.size()),&count))&&count) {
+                for(UINT32 i=0;i<count;++i) {
+                    const auto& r=ranges[i];
+                    lines->push_back(clipped(r.left,r.top,r.width,r.height));
+                }
+            } else lines->push_back(bounds);
+        }
+        return bounds;
+    }
     float height(const Str& str,float w,int size) {
         ComPtr<IDWriteTextLayout> layout;
         if(FAILED(writer->CreateTextLayout(str.data(),UINT32(str.size()),font(size,700,0,true),w,100000,&layout))) return 32;

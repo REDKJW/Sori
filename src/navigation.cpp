@@ -57,6 +57,7 @@ void App::rebuild(bool reset) {
 void App::go(Page page,Id id,Str album) {
     if(page==v.page&&page!=Page::Album&&page!=Page::List&&v.query.empty()) return;
     if(v.page==Page::Themes) leaveThemes();
+    backgroundPress.reset();hoverSince=0;
     remember(); history.push_back(v);
     if(history.size()>60) history.erase(history.begin());
     v={}; v.page=page; v.list=id; v.album=move(album); v.global=page==Page::Music;
@@ -69,6 +70,7 @@ void App::go(Page page,Id id,Str album) {
 void App::back() {
     if(history.empty()) {go(Page::Music);return;}
     if(v.page==Page::Themes) leaveThemes();
+    backgroundPress.reset();hoverSince=0;
     v=move(history.back()); history.pop_back();
     if(v.page==Page::Themes) {candidate=skin;themeFirst=0;}
     if(v.page==Page::List&&!lib.lists.contains(v.list)) {v={};v.page=Page::Lists;v.global=false;}
@@ -215,6 +217,10 @@ int App::which(float x,float y) const {
     for(int i=int(hits.size())-1;i>=0;--i) if(hits[i].box.has(x,y)) return i;
     return -1;
 }
+bool App::backgroundAt(float x,float y) const {
+    if(modal||v.page!=Page::Now||!q.current()||!nowBody.has(x,y)||which(x,y)>=0) return false;
+    return std::none_of(nowContent.begin(),nowContent.end(),[&](Box b){return b.has(x,y);});
+}
 void App::slide(float x,float y,bool finish) {
     auto b=dragBox;
     float f=clamp((x-b.x)/max(1.f,b.w),0.f,1.f);
@@ -236,20 +242,37 @@ void App::slide(float x,float y,bool finish) {
 void App::mouse(UINT msg,float x,float y) {
     if(mouseX!=x||mouseY!=y) {mouseX=x;mouseY=y;hoverSince=GetTickCount64();}
     int k=which(x,y);
+    if(backgroundPress&&(std::abs(backgroundPress->x-x)>4||std::abs(backgroundPress->y-y)>4))
+        backgroundPress.reset();
     if(msg==WM_MOUSEMOVE) {
         if(drag) slide(x,y,false);
         else refresh();
         return;
     }
+    hoverSince=0;
     if(msg==WM_LBUTTONUP) {
         int down=pressed; pressed=-1;
+        auto press=backgroundPress; backgroundPress.reset();
         if(drag) {slide(x,y,true);drag=0;ReleaseCapture();return;}
         ReleaseCapture();
-        if(k>=0&&k==down) {auto fn=hits[k].fn;if(fn) fn();}
+        if(press) {
+            if(backgroundAt(x,y)&&q.current()==press->song&&q.rows[q.at].id==press->row) {
+                if(sounding()&&prefs.playback.stopOnBlank) stop();
+                else toggle();
+            }
+        } else if(k>=0&&k==down) {auto fn=hits[k].fn;if(fn) fn();}
         return;
     }
     SetFocus(hwnd); focus=-1; refresh();
-    if(k<0) return;
+    backgroundPress.reset();
+    if(k<0) {
+        pressed=-1;
+        if(msg==WM_LBUTTONDOWN&&backgroundAt(x,y)) {
+            SetCapture(hwnd);
+            backgroundPress=BackgroundPress{x,y,q.current(),q.rows[q.at].id};
+        }
+        return;
+    }
     auto h=hits[k];
     if(msg==WM_RBUTTONUP&&h.row) {menu(h.row);return;}
     if(msg==WM_LBUTTONDBLCLK&&h.row) {startRow(h.row);return;}
@@ -268,6 +291,7 @@ void App::mouse(UINT msg,float x,float y) {
     }
 }
 void App::wheel(float amount) {
+    backgroundPress.reset();
     if(modal) return;
     if(v.page==Page::Themes) {
         themeFirst=clamp(themeFirst+(amount>0?1:-1),0,max(0,int(savedThemes.size())+2-themeRows()));

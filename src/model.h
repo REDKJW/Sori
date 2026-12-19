@@ -102,7 +102,7 @@ struct PlaybackOptions {
     static constexpr int maxJump=600,maxRestart=60;
     int left=5,right=5,up=0,down=0;
     int volumeStep=5,restartAfter=3;
-    bool showJumps=false;
+    bool showJumps=false,stopOnBlank=false;
     bool operator==(const PlaybackOptions&) const=default;
 };
 struct Queue {

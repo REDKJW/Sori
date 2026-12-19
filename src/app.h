@@ -76,6 +76,11 @@ struct Hit {
     Box box; Str label; Fn fn;
     Id row=0;
     int drag=0;
+    bool tooltip=true;
+};
+struct BackgroundPress {
+    float x,y;
+    Id song,row;
 };
 struct App : Canvas {
     HWND hwnd=nullptr,edit=nullptr;
@@ -113,6 +118,10 @@ struct App : Canvas {
     Box nameBox() const {return {W/2-184,H/2-22,368,24};}
     bool editBusy=false;
     vector<Hit> hits;
+    // Non-interactive content blocks the background click without adding tab stops.
+    vector<Box> nowContent;
+    Box nowBody;
+    std::optional<BackgroundPress> backgroundPress;
     Str notice,details;
     ULONGLONG noticeEnd=0,lastSave=0,hoverSince=0;
     int inFlight=0, volumeBefore=0;
@@ -214,7 +223,8 @@ struct App : Canvas {
     void empty(Str title,Str subtitle,Str action,Fn fn);
     void inputLayer();
     void lyricsPanel(Box b);
-    void hit(Box b,Str tip,Fn fn,Id row=0,int slider=0);
+    Hit& hit(Box b,Str tip,Fn fn,Id row=0,int slider=0);
+    bool backgroundAt(float x,float y) const;
     int which(float x,float y) const;
     void button(Box b,Str label,Fn fn,int mode=0,wchar_t glyph=0);
     void glyph(Box b,wchar_t code,Str tip,Fn fn,bool active=false,int size=18,Part part=Part::Icon,

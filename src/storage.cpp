@@ -43,6 +43,9 @@ void writeSettings(sqlite3* c,const Prefs& p) {
     const auto& o=p.playback;
     Statement(c,"INSERT OR REPLACE INTO playback_options VALUES(1,?,?,?,?,?,?,?)").write(
         o.left,o.right,o.up,o.down,o.volumeStep,o.restartAfter,o.showJumps);
+    // Older players insert a fixed number of columns into playback_options.
+    execute(c,"CREATE TABLE IF NOT EXISTS playback_flags(name TEXT PRIMARY KEY,value INTEGER NOT NULL)");
+    Statement(c,"INSERT OR REPLACE INTO playback_flags VALUES('stop_on_blank',?)").write(o.stopOnBlank);
 }
 void loadPlayback(sqlite3* db,PlaybackOptions& o) {
     Statement exists(db,"SELECT 1 FROM sqlite_master WHERE type='table' AND name='playback_options'");
@@ -62,6 +65,11 @@ void loadPlayback(sqlite3* db,PlaybackOptions& o) {
     o.volumeStep=bounded(4,1,100,o.volumeStep);
     o.restartAfter=bounded(5,0,o.maxRestart,o.restartAfter);
     o.showJumps=bounded(6,0,1,o.showJumps)!=0;
+    Statement flags(db,"SELECT 1 FROM sqlite_master WHERE type='table' AND name='playback_flags'");
+    if(flags.read()) {
+        Statement click(db,"SELECT value FROM playback_flags WHERE name='stop_on_blank'");
+        if(click.read()&&sqlite3_column_type(click.s,0)==SQLITE_INTEGER) o.stopOnBlank=click.number(0)==1;
+    }
 }
 const char schema[]=R"sql(
 BEGIN IMMEDIATE;
