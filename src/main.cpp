@@ -1,0 +1,231 @@
+#include "app.h"
+
+namespace sori {
+namespace {
+constexpr wchar_t windowClass[]=L"SoriPlayer.Main.1";
+LRESULT CALLBACK inputProc(HWND h,UINT m,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR data) {
+    auto& a=*reinterpret_cast<App*>(data);
+    if(m==WM_KEYDOWN) {
+        if(wp==VK_TAB) {a.key(VK_TAB,GetKeyState(VK_SHIFT)<0,false);return 0;}
+        if(wp==VK_ESCAPE||wp==VK_RETURN) {
+            if(a.modal) a.closeInput(wp==VK_RETURN);
+            else {
+                if(wp==VK_ESCAPE) {a.v.query.clear();a.updateEdit(true);a.rebuild(true);}
+                if(wp==VK_RETURN&&!a.visible.empty()) a.select(a.visible.front().id);
+                SetFocus(a.hwnd);
+            }
+            return 0;
+        }
+        if(wp=='A'&&GetKeyState(VK_CONTROL)<0) {SendMessageW(h,EM_SETSEL,0,-1);return 0;}
+    }
+    if(m==WM_CHAR&&(wp==VK_TAB||wp==VK_RETURN||wp==VK_ESCAPE)) return 0;
+    if(m==WM_SETFOCUS||m==WM_KILLFOCUS) {a.focus=-1;a.refresh();InvalidateRect(h,nullptr,TRUE);}
+    if(m==WM_PAINT && !a.modal&&a.v.query.empty()&&GetFocus()!=h) {
+        PAINTSTRUCT ps;
+        HDC dc=BeginPaint(h,&ps);
+        RECT r; GetClientRect(h,&r);
+        FillRect(dc,&r,a.editBg);
+        auto old=SelectObject(dc,a.editFont);
+        SetBkMode(dc,TRANSPARENT);
+        SetTextColor(dc,colorRef(a.c.faint));
+        DrawTextW(dc,a.v.page==Page::Music?L"곡, 아티스트, 앨범 검색":L"이 목록에서 찾기",-1,&r,
+                  DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
+        SelectObject(dc,old); EndPaint(h,&ps);return 0;
+    }
+    return DefSubclassProc(h,m,wp,lp);
+}
+void setScale(App& a,UINT dpi) {
+    a.scale=dpi/96.f;
+    HFONT old=a.editFont;
+    a.editFont=CreateFontW(-int(15*a.scale),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Malgun Gothic");
+    SendMessageW(a.edit,WM_SETFONT,WPARAM(a.editFont),TRUE);
+    if(old) DeleteObject(old);
+    if(a.target) a.target->SetDpi(float(dpi),float(dpi));
+}
+}
+void App::open(HWND window) {
+    hwnd=window;
+    init();
+    store.open(dataPath(),lib);
+    edit=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|ES_AUTOHSCROLL|WS_TABSTOP,
+        0,0,0,0,hwnd,HMENU(101),GetModuleHandleW(nullptr),nullptr);
+    SetWindowSubclass(edit,inputProc,1,DWORD_PTR(this));
+    setScale(*this,GetDpiForWindow(hwnd));
+    restoreTheme();
+    RECT rect;GetClientRect(hwnd,&rect);W=rect.right/scale;H=rect.bottom/scale;
+    worker.start(hwnd);
+    setGain(); rebuild(true); updateEdit(true);
+    if(song()) {
+        state=Paused;loadArt(q.current());loadLyrics();
+        note(L"멈춘 위치를 불러왔습니다. 재생 버튼으로 이어 들으세요.");
+    }
+    if(!lib.songs.empty()) {
+        worker.submit([this,songs=lib.songs] {
+            Ids lost;
+            for(auto& [id,t]:songs) {
+                if(worker.quit) return;
+                try {File f(t.path); if(!f.same(t)) lost.insert(id);}
+                catch(...) {lost.insert(id);}
+            }
+            worker.done([this,lost]{
+                for(auto id:lost) if(lib.songs.contains(id)&&!revisions[id]) missing.insert(id);
+                if(!missing.empty()) note(L"음원 "+to_wstring(missing.size())+L"곡을 확인하세요. 곡 메뉴에서 다시 연결할 수 있습니다.",{},8000);
+            });
+        });
+    }
+    DragAcceptFiles(hwnd,TRUE);
+    SetTimer(hwnd,1,80,nullptr);
+}
+void App::paint() {
+    PAINTSTRUCT ps; BeginPaint(hwnd,&ps);
+    if(!target) {
+        RECT r; GetClientRect(hwnd,&r);
+        auto props=D2D1::RenderTargetProperties();
+        props.dpiX=props.dpiY=scale*96;
+        check(factory->CreateHwndRenderTarget(props,D2D1::HwndRenderTargetProperties(hwnd,
+            D2D1::SizeU(UINT(max(1L,r.right)),UINT(max(1L,r.bottom)))),&target),L"재생 화면을 열 수 없습니다.");
+        attach(target.Get());
+    }
+    rt->BeginDraw();draw();
+    if(FAILED(rt->EndDraw())) {attach(nullptr);target.Reset();refresh();}
+    EndPaint(hwnd,&ps);
+}
+LRESULT CALLBACK windowProc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp) {
+    auto p=reinterpret_cast<App*>(GetWindowLongPtrW(hwnd,GWLP_USERDATA));
+    if(m==WM_NCCREATE) {
+        p=static_cast<App*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
+        SetWindowLongPtrW(hwnd,GWLP_USERDATA,LONG_PTR(p));
+    }
+    if(!p) return DefWindowProcW(hwnd,m,wp,lp);
+    auto& a=*p;
+    try {
+        switch(m) {
+        case WM_CREATE: a.open(hwnd);return 0;
+        case WM_GETMINMAXINFO: {
+            UINT dpi=GetDpiForWindow(hwnd);
+            RECT r{0,0,MulDiv(780,dpi,96),MulDiv(405,dpi,96)};
+            AdjustWindowRectExForDpi(&r,WS_OVERLAPPEDWINDOW,FALSE,0,dpi);
+            reinterpret_cast<MINMAXINFO*>(lp)->ptMinTrackSize={r.right-r.left,r.bottom-r.top};return 0;
+        }
+        case WM_DPICHANGED: {
+            setScale(a,HIWORD(wp));
+            auto r=reinterpret_cast<RECT*>(lp);
+            SetWindowPos(hwnd,nullptr,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOACTIVATE|SWP_NOZORDER);
+            return 0;
+        }
+        case WM_SIZE:
+            if(wp!=SIZE_MINIMIZED&&a.edit) {
+                a.remember();
+                a.W=LOWORD(lp)/a.scale; a.H=HIWORD(lp)/a.scale;
+                auto old=a.rowH;
+                a.layout();
+                if(old!=a.rowH&&indexOf(a.visible,a.v.top)>=0) a.v.scroll=clamp(a.rowH*indexOf(a.visible,a.v.top)+a.v.offset,0.f,a.limit);
+                if(a.target&&FAILED(a.target->Resize(D2D1::SizeU(LOWORD(lp),HIWORD(lp))))) {a.attach(nullptr);a.target.Reset();}
+                a.refresh();
+            }
+            return 0;
+        case WM_ERASEBKGND: return 1;
+        case WM_PAINT: a.paint();return 0;
+        case WM_CTLCOLOREDIT: {
+            auto dc=HDC(wp);
+            SetTextColor(dc,colorRef(a.c.text));SetBkColor(dc,colorRef(a.c.field));
+            return LRESULT(a.editBg);
+        }
+        case WM_COMMAND:
+            if(HWND(lp)==a.edit&&HIWORD(wp)==EN_CHANGE&&!a.editBusy&&!a.modal) {
+                wchar_t query[256]{}; GetWindowTextW(a.edit,query,256);
+                a.v.query=query; a.rebuild(true);
+            }
+            return 0;
+        case WM_DROPFILES: {
+            auto drop=HDROP(wp); vector<Str> names;
+            UINT n=DragQueryFileW(drop,0xffffffff,nullptr,0);
+            for(UINT i=0;i<n;++i) {
+                auto len=DragQueryFileW(drop,i,nullptr,0);
+                Str name(len+1,0); name.resize(DragQueryFileW(drop,i,name.data(),len+1)); names.push_back(move(name));
+            }
+            DragFinish(drop);
+            if(!a.modal&&!names.empty()) {
+                if(names.size()==1&&lower(names[0]).ends_with(L".soritheme")) {
+                    if(a.v.page!=Page::Themes) a.go(Page::Themes);
+                    a.previewThemeFile(names[0]);
+                } else a.import(move(names));
+            }
+            return 0;
+        }
+        case WM_TIMER: if(!a.closing) a.tick();return 0;
+        case Ready: if(!a.closing) a.worker.process();return 0;
+        case WM_KEYDOWN:
+            if((lp&(1<<30))&&(wp==VK_SPACE||wp==VK_RETURN)) return 0;
+            a.key(UINT(wp),GetKeyState(VK_SHIFT)<0,GetKeyState(VK_CONTROL)<0);return 0;
+        case WM_MOUSEWHEEL: a.wheel(-GET_WHEEL_DELTA_WPARAM(wp)*.82f);return 0;
+        case WM_MOUSELEAVE: a.mouseX=a.mouseY=-1;a.refresh();return 0;
+        case WM_MOUSEMOVE: {
+            TRACKMOUSEEVENT track{sizeof(track),TME_LEAVE,hwnd,0};TrackMouseEvent(&track);
+            [[fallthrough]];
+        }
+        case WM_LBUTTONDOWN:case WM_LBUTTONUP:case WM_LBUTTONDBLCLK:case WM_RBUTTONUP:
+            a.mouse(m,GET_X_LPARAM(lp)/a.scale,GET_Y_LPARAM(lp)/a.scale);return 0;
+        case WM_CAPTURECHANGED: a.pressed=-1; a.drag=0; return 0;
+        case WM_SETCURSOR:
+            if(LOWORD(lp)==HTCLIENT&&a.which(a.mouseX,a.mouseY)>=0) {SetCursor(LoadCursorW(nullptr,IDC_HAND));return TRUE;}
+            break;
+        case WM_CLOSE:
+            if(a.modal) {a.closeInput(false);return 0;}
+            a.closing=true;
+            if(a.state==App::Playing) a.q.pos=a.player.position;
+            if(!a.save(Store::Settings|Store::Session,true)&&
+                !a.confirm(L"저장하지 못했습니다. 마지막으로 저장된 데이터를 유지하고 종료할까요?",L"저장 오류")) {
+                a.closing=false;return 0;
+            }
+            a.player.stop(); KillTimer(hwnd,1); DestroyWindow(hwnd);return 0;
+        case WM_DESTROY: PostQuitMessage(0);return 0;
+        }
+    } catch(const Error& e) {
+        if(m==WM_CREATE||m==WM_PAINT) {a.show(e.why,MB_ICONERROR);PostQuitMessage(1);return -1;}
+        a.note(e.why);
+        return 0;
+    }
+    return DefWindowProcW(hwnd,m,wp,lp);
+}
+int launch(HINSTANCE instance,int cmd) {
+    App app;
+    WNDCLASSEXW wc{sizeof(wc)};
+    wc.style=CS_DBLCLKS;wc.lpfnWndProc=windowProc;wc.hInstance=instance;
+    wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);wc.lpszClassName=windowClass;
+    wc.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(1));
+    RegisterClassExW(&wc);
+    RECT screen{}; SystemParametersInfoW(SPI_GETWORKAREA,0,&screen,0);
+    int dpi=GetDpiForSystem();
+    int sw=screen.right-screen.left,sh=screen.bottom-screen.top;
+    int w=min(MulDiv(1140,dpi,96),sw-24),h=min(MulDiv(752,dpi,96),sh-16);
+    HWND window=CreateWindowExW(0,windowClass,L"Sori  ·  로컬 MP3 플레이어",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,
+        screen.left+(sw-w)/2,screen.top+(sh-h)/2,w,h,nullptr,nullptr,instance,&app);
+    if(!window) return 1;
+    ShowWindow(window,cmd);UpdateWindow(window);
+    MSG msg{};
+    while(GetMessageW(&msg,nullptr,0,0)>0) {TranslateMessage(&msg);DispatchMessageW(&msg);}
+    return int(msg.wParam);
+}
+}
+int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int cmd) {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    auto lock=CreateMutexW(nullptr,FALSE,L"Local\\SoriPlayer.Single.1");
+    if(lock&&GetLastError()==ERROR_ALREADY_EXISTS) {
+        if(auto previous=FindWindowW(sori::windowClass,nullptr)) {
+            ShowWindow(previous,SW_RESTORE);SetForegroundWindow(previous);
+        }
+        CloseHandle(lock);return 0;
+    }
+    CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE);
+    INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_STANDARD_CLASSES};InitCommonControlsEx(&controls);
+    int result=1;
+    if(SUCCEEDED(MFStartup(MF_VERSION))) {
+        result=sori::launch(instance,cmd);
+        MFShutdown();
+    } else MessageBoxW(nullptr,L"Windows 미디어 기능을 초기화할 수 없습니다.",L"Sori",MB_ICONERROR);
+    CoUninitialize();
+    if(lock) CloseHandle(lock);
+    return result;
+}

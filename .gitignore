@@ -1,0 +1,36 @@
+/build/
+/tmp/
+/.vs/
+*.user
+
+# Local project notes, design archive and older packages
+/AGENTS.md
+/WORK_RECORDS.md
+/PILOT_CHECKS.md
+/로컬_MP3_플레이어_구현서.md
+/output/*
+!/output/windows/
+/output/windows/*
+!/output/windows/Sori.exe
+!/output/windows/사용법.md
+!/output/windows/테마_작성법.md
+!/output/windows/themes/
+/output/windows/themes/**
+!/output/windows/themes/**/
+!/output/windows/themes/**/*.soritheme
+
+# Local libraries, media and credentials
+*.db
+*.db-*
+*.sqlite*
+*.mp3
+*.lrc
+*.log
+*.pdb
+*.dmp
+.env
+.env.*
+*.key
+*.pem
+*.pfx
+*.p12

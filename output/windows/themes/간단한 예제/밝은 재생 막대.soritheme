@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "name": "밝은 재생 막대",
+  "base": "dark",
+  "colors": {
+    "player": "#E4E0D9",
+    "playerText": "#191B1A",
+    "playerSub": "#363836",
+    "playerPrimary": "#222A28",
+    "playerOnPrimary": "#F8F9F4",
+    "playerAccent": "#223D36",
+    "playerField": "#C9C6BF",
+    "playerFaint": "#424945",
+    "playerDanger": "#862E20"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "name": "밝은 상단",
+  "base": "dark",
+  "colors": {
+    "header": "#F1EDE4",
+    "headerText": "auto",
+    "headerSub": "auto",
+    "headerAccent": "#285953",
+    "headerPrimary": "#285953"
+  }
+}
