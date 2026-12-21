@@ -211,7 +211,7 @@ void App::settings() {
         }
         y+=rowH;
     }
-    text(L"Sori   0.11.4     ·     Windows x64     ·     로컬 MP3 플레이어",{x+3,y,w,versionHeight},13,c.faint);
+    text(L"Sori   0.12.0     ·     Windows x64     ·     로컬 MP3 플레이어",{x+3,y,w,versionHeight},13,c.faint);
     finishSettingsList(first);
 }
 void App::inputLayer() {
@@ -262,6 +262,7 @@ void App::draw() {
         hit({x,y,w,43},L"알림 닫기",[this]{if(!details.empty())show(details);notice.clear();details.clear();refresh();});
     }
     if(modal) inputLayer();
+    else if(rateChoice>=0) ratePicker();
     if(focus>=0&&focus<int(hits.size())) edge(hits[focus].box.inset(1),c.accent,5,2);
     int k=which(mouseX,mouseY);
     if(!drag&&k>=0&&hits[k].tooltip&&!hits[k].label.empty()&&hoverSince&&GetTickCount64()-hoverSince>=600) {

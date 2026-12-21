@@ -94,6 +94,10 @@ struct App : Canvas {
     Prefs& prefs=lib.prefs;
     Player player;
     Segment segment;
+    int rateIndex=normalRate,rateChoice=-1;
+    Box rateButton;
+    void setRate(int index);
+    void ratePicker();
     enum State { Stopped,Preparing,Playing,Paused,Failure } state=Stopped;
     bool automatic=false, deviceLost=false;
     Ids failed,missing;

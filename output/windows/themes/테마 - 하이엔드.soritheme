@@ -4,6 +4,16 @@
   "base": "dark",
   "backgroundOpacity": 1,
   "playerOpacity": 1,
+  "typography": {
+    "nowTitle": {
+      "maxSize": 44,
+      "weight": 600,
+      "letterSpacing": 1.2
+    },
+    "nowAlbum": {
+      "letterSpacing": 2
+    }
+  },
   "colors": {
     "background": "#242220",
     "player": "#252322",

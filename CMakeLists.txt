@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Sori VERSION 0.11.4 LANGUAGES CXX RC)
+project(Sori VERSION 0.12.0 LANGUAGES CXX RC)
 if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "Use MSVC x64 with the Windows SDK")
 endif()

@@ -216,9 +216,15 @@ struct Segment {
     bool active() const {return a>=0&&b>a;}
     bool contains(Id pos) const {return active()&&a<=pos&&pos<b;}
 };
+struct PlaybackRate { int percent; const wchar_t* label; };
+inline constexpr PlaybackRate playbackRates[]{
+    {50,L"0.5×"},{75,L"0.75×"},{100,L"1×"},{150,L"1.5×"},{200,L"2×"},{250,L"2.5×"},{300,L"3×"}
+};
+inline constexpr int rateCount=int(std::size(playbackRates));
+inline constexpr int normalRate=2;
 class Player {
     friend struct PlayerTest;
-    struct Request { unsigned gen; Track song; Str device; Id from; Segment segment; };
+    struct Request { unsigned gen; Track song; Str device; Id from; Segment segment; int percent; };
     std::thread thread;
     std::mutex mutex;
     std::condition_variable wake;
@@ -234,7 +240,7 @@ public:
     std::atomic<Id> position=0;
     Player();
     ~Player();
-    void play(const Track&,const Str&,Id,Segment segment={});
+    void play(const Track&,const Str&,Id,Segment segment,int rateIndex);
     void stop();
     std::optional<Event> pop();
 };

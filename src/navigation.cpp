@@ -144,6 +144,15 @@ void App::revealSetting(int index) {
         v.scroll=clamp(bottom-(settingsBottom()-listY),0.f,limit);
 }
 void App::key(UINT vk,bool shift,bool ctrl) {
+    if(rateChoice>=0&&!modal) {
+        if(vk==VK_ESCAPE||vk==VK_BACK) {setRate(-1);return;}
+        if(vk==VK_RETURN||vk==VK_SPACE) {setRate(rateChoice);return;}
+        if(vk==VK_HOME) rateChoice=0;
+        if(vk==VK_END) rateChoice=rateCount-1;
+        if(vk==VK_LEFT||vk==VK_UP||(vk==VK_TAB&&shift)) rateChoice=(rateChoice+rateCount-1)%rateCount;
+        if(vk==VK_RIGHT||vk==VK_DOWN||(vk==VK_TAB&&!shift)) rateChoice=(rateChoice+1)%rateCount;
+        refresh();return;
+    }
     if(vk==VK_TAB) {
         int n=int(hits.size());
         auto next=focus+(shift?-1:1);
@@ -312,7 +321,7 @@ void App::mouse(UINT msg,float x,float y) {
 }
 void App::wheel(float amount) {
     backgroundPress.reset();
-    if(modal) return;
+    if(modal||rateChoice>=0) return;
     if(settingsPage()) {pressed=-1;hoverSince=0;}
     if(v.page==Page::Themes) {
         themeFirst=clamp(themeFirst+(amount>0?1:-1),0,max(0,int(savedThemes.size())+2-themeRows()));

@@ -211,6 +211,9 @@ LRESULT CALLBACK windowProc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp) {
             }
             return 0;
         case Ready: if(!a.closing) a.worker.process();return 0;
+        case WM_KILLFOCUS:
+            if(a.rateChoice>=0) a.setRate(-1);
+            break;
         case WM_KEYDOWN:
             if((lp&(1<<30))&&(wp==VK_SPACE||wp==VK_RETURN||wp=='L')) return 0;
             a.key(UINT(wp),GetKeyState(VK_SHIFT)<0,GetKeyState(VK_CONTROL)<0);return 0;

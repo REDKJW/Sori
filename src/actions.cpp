@@ -225,7 +225,7 @@ void App::prepare(bool autoNext) {
     }
     automatic=autoNext; state=Preparing; problem.clear();
     if(segment.active()&&!segment.contains(q.pos)) q.pos=segment.a;
-    setGain(); player.play(*song(),prefs.device,q.pos,segment);
+    setGain(); player.play(*song(),prefs.device,q.pos,segment,rateIndex);
     refresh();
 }
 void App::changed(bool play,bool autoNext,bool paused) {
@@ -238,6 +238,19 @@ void App::changed(bool play,bool autoNext,bool paused) {
     save(Store::Session);
     if(v.page==Page::Queue) rebuild();
     if(play) prepare(autoNext);
+    refresh();
+}
+void App::setRate(int index) {
+    rateChoice=-1;
+    focus=-1;
+    pressed=-1;
+    if(index>=0&&index<rateCount&&index!=rateIndex) {
+        rateIndex=index;
+        if(sounding()&&song()) {
+            q.pos=player.position.load();
+            prepare(automatic);
+        }
+    }
     refresh();
 }
 void App::pause() {

@@ -1,4 +1,5 @@
 #include "model.h"
+#include "tempo.h"
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
@@ -245,10 +246,10 @@ void Player::stop() {
     ++epoch; pending.reset(); events.clear();
     wake.notify_one();
 }
-void Player::play(const Track& t,const Str& dev,Id from,Segment segment) {
+void Player::play(const Track& t,const Str& dev,Id from,Segment segment,int rateIndex) {
     std::lock_guard lock(mutex);
     ++epoch; events.clear(); position=from;
-    pending=Request{epoch,t,dev,from,segment};
+    pending=Request{epoch,t,dev,from,segment,playbackRates[rateIndex].percent};
     wake.notify_one();
 }
 void Player::post(Event e) {
@@ -282,7 +283,8 @@ void Player::render(const Request& r) {
     Decoder d(file,r.from);
     if(epoch!=r.gen) return;
     PlaybackSource source(d,r.from,r.segment);
-    if(!source.refill()) {
+    TempoSource tempo(source,d.format.nSamplesPerSec,d.format.nChannels,r.percent);
+    if(!tempo.refill()) {
         if(r.from) {post({Event::Ended,r.gen,{}}); return;}
         throw Error{bad};
     }
@@ -315,11 +317,11 @@ void Player::render(const Request& r) {
         {
             std::lock_guard lock(mutex);
             if(epoch!=r.gen) return;
-            position=source.position(max(0LL,written-padding));
+            position=source.position(tempo.mediaFrames(max(0LL,written-padding)));
         }
-        if(padding<capacity && source.refill()) {
+        if(padding<capacity && tempo.refill()) {
             UINT32 n=capacity-padding;
-            const short* input=source.consume(n);
+            const short* input=tempo.consume(n);
             BYTE* raw=nullptr;
             output(sink->GetBuffer(n,&raw));
             auto out=reinterpret_cast<short*>(raw);

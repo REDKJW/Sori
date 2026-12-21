@@ -1,4 +1,5 @@
 #include "render.h"
+#include "tempo.h"
 #include "window_position.h"
 #include "shell_identity.h"
 #include <shlwapi.h>
@@ -323,6 +324,10 @@ void afterglowTests() {
         REQUIRE(a.skin->picture(part));
     REQUIRE(a.skin->picture(Part::Play)->pixels!=a.skin->picture(Part::Pause)->pixels);
     afterglowContrast(*a.skin);
+    const auto& type=a.skin->typography;
+    REQUIRE(Str(a.skin->textFamily())==defaultFont&&Str(a.skin->titleFamily())==defaultFont);
+    REQUIRE(type.nowTitle.maxSize==44&&type.nowTitle.weight==600&&type.nowTitle.letterSpacing==1.2f);
+    REQUIRE(type.nowAlbumSpacing==2&&!type.playerTitleSpacing&&!a.skin->primaryLyricsButton);
     auto views=[&](Str name) {
         capture(a,root+L"afterglow-"+name+L"-150.png",1.5f);
         capture(a,root+L"afterglow-"+name+L".png",1);
@@ -803,6 +808,135 @@ void fontTests() {
         a.theme(trimmed);a.theme(builtin(false));REQUIRE(family(a)==defaultFont);
         pass("T39 restart, text hits, lyric relayout, missing font keeps palette, legacy and built-in reset");
     }
+}
+void tempoTests() {
+    struct Samples {
+        vector<short> pcm;
+        int channels;
+        size_t cursor=0;
+        bool refill() const {return cursor<pcm.size();}
+        const short* consume(UINT32& n) {
+            n=min({n,137u,UINT32((pcm.size()-cursor)/channels)});
+            auto result=pcm.data()+cursor;
+            cursor+=size_t(n)*channels;
+            return result;
+        }
+    };
+    constexpr int expected[]{50,75,100,150,200,250,300};
+    static_assert(std::size(expected)==rateCount);
+    for(int i=0;i<rateCount;++i) {
+        const int pct=playbackRates[i].percent;
+        REQUIRE(pct==expected[i]);
+        for(int channels:{1,2}) {
+            int sampleRate=channels==1?32000:44100;
+            for(int length:{0,1,17,399,442,880,1320,2199,2641,sampleRate+123}) {
+                Samples input{{},channels};
+                for(int frame=0;frame<length;++frame) {
+                    auto value=short(21000*sin(6.28318530718*443*frame/sampleRate));
+                    input.pcm.push_back(value);
+                    if(channels==2) input.pcm.push_back(-value);
+                }
+                TempoSource tempo(input,sampleRate,channels,pct);
+                int frames=0,crossings=0;
+                short previous=0;
+                while(tempo.refill()) {
+                    UINT32 count=213;
+                    auto out=tempo.consume(count);
+                    REQUIRE(count&&count<=213);
+                    for(UINT32 f=0;f<count;f++) {
+                        auto value=out[f*channels];
+                        if(channels==2) REQUIRE(out[2*f+1]==-value);
+                        if(pct==100) REQUIRE(value==input.pcm.at(size_t(frames)*channels));
+                        if(previous<0&&value>=0) ++crossings;
+                        previous=value;
+                        ++frames;
+                    }
+                    REQUIRE(frames<3*sampleRate);
+                }
+                REQUIRE(frames==(length*100+pct-1)/pct);
+                if(length>sampleRate) {
+                    double hz=double(crossings)*sampleRate/frames;
+                    std::cout<<"rate "<<pct<<"% channels "<<channels<<" pitch "<<hz<<" Hz\n";
+                    REQUIRE(std::abs(hz-443)<8);
+                }
+            }
+        }
+    }
+    pass("T56 exact tempo lengths, packet boundaries, tiny tails, stereo phase, 443 Hz pitch and bit-exact normal speed");
+}
+void speedTests() {
+    App a;a.init();a.W=1280;a.H=720;a.worker.start(nullptr);
+    REQUIRE(a.store.open(root+L"speed.db",a.lib));
+    a.prefs.muted=true;
+    auto t=inspect(root+L"a.mp3");t.id=1;t.title=L"봄밤의 산책";t.artist=L"Sori";t.album=L"Playlist";
+    auto u=inspect(root+L"b.mp3");u.id=2;
+    a.lib.songs[1]=t;a.lib.songs[2]=u;a.covers[1]={};a.covers[2]={};
+    a.q.start({{1,1},{2,2}},0);a.q.pos=13000;a.state=App::Paused;
+    a.go(Page::Now);
+    auto control=[&](const Str& name) {
+        for(auto& h:a.hits) if(h.label==name) return h.box;
+        throw std::runtime_error("missing speed test button");
+    };
+    auto click=[&](Box b) {
+        float x=b.x+b.w/2,y=b.y+b.h/2;
+        a.mouse(WM_LBUTTONDOWN,x,y);a.mouse(WM_LBUTTONUP,x,y);
+        a.mouseX=a.mouseY=-1;a.hoverSince=0;
+    };
+    auto pump=[&]{a.worker.process();a.tick();};
+    capture(a,root+L"speed-ready.png",1);
+    for(auto& h:a.hits) REQUIRE(h.label!=L"정지");
+    REQUIRE(a.rateIndex==normalRate);
+    click(control(L"재생 속도  1×"));
+    capture(a,root+L"speed-menu.png",1);
+    REQUIRE(a.hits.size()==rateCount+1);
+    float end=0;
+    for(auto rate:playbackRates) {
+        Box b=control(rate.label);REQUIRE(b.x>=end&&b.y+b.h<=a.barY);end=b.x+b.w;
+    }
+    click(control(L"0.75×"));
+    REQUIRE(a.rateIndex==1&&a.rateChoice==-1&&a.state==App::Paused&&a.q.pos==13000);
+    a.prefs.playback.showJumps=true;
+    a.theme(parseTheme(readThemeFile(sample(highEndName))));
+    capture(a,root+L"speed-tight.png",1,780,405);
+    REQUIRE(control(L"재생 위치").w>90);
+    click(control(L"재생 속도  0.75×"));
+    capture(a,root+L"speed-tight-menu.png",1.5f,1170,608);
+    a.key(VK_END,false,false);a.key(VK_RETURN,false,false);
+    REQUIRE(a.rateIndex==6&&a.q.pos==13000);
+    capture(a,root+L"speed-three.png",1.5f);
+    click(a.rateButton);a.key(VK_HOME,false,false);a.key(VK_ESCAPE,false,false);
+    REQUIRE(a.rateIndex==6&&a.rateChoice==-1);
+    click(a.rateButton);capture(a,root+L"speed-themed.png",1);
+    click({1,1,10,10});REQUIRE(a.rateChoice==-1&&a.state==App::Paused);
+    pass("T57 seven speeds, button replacement, compact layout, keyboard, dismiss and paused selection");
+
+    a.toggle();
+    for(int index=0;index<rateCount;++index) {
+        if(a.state==App::Playing) a.q.pos=a.player.position;
+        auto start=a.q.pos;
+        a.setRate(index);
+        REQUIRE(a.sounding()&&a.rateIndex==index&&a.q.current()==1&&a.q.pos>=start);
+        waitFor([&]{pump();return a.state==App::Playing&&a.q.pos>start+40;});
+        auto begin=a.q.pos;
+        auto clock=GetTickCount64();
+        Sleep(650);pump();
+        auto elapsed=GetTickCount64()-clock;
+        double factor=double(a.q.pos-begin)/elapsed;
+        std::cout<<"WASAPI "<<playbackRates[index].percent<<"% measured "<<factor<<"\n";
+        REQUIRE(a.player.gain==0&&std::abs(factor-playbackRates[index].percent/100.)<.24);
+    }
+    a.pause();a.seek(23000);a.markSegment();a.pause();a.seek(23200);a.markSegment();
+    for(int index:{0,6}) {
+        a.setRate(index);
+        int wraps=0;Id last=23000;
+        waitFor([&]{pump();REQUIRE(a.sounding()&&a.segment.contains(a.q.pos));
+            if(a.q.pos<last) ++wraps;
+            last=a.q.pos;return wraps>=2;});
+    }
+    a.advance();REQUIRE(a.q.current()==2&&a.rateIndex==6&&!a.segment.active());
+    waitFor([&]{pump();return a.state==App::Stopped;},3500);
+    REQUIRE(a.q.pos==0);
+    pass("T58 muted WASAPI at seven rates, live switch, A-B at 0.5x/3x, rate across next track and natural end");
 }
 void loopTests() {
     App a;a.init();a.W=1280;a.H=720;a.worker.start(nullptr);
@@ -1585,6 +1719,7 @@ int wmain(int argc,wchar_t** argv) {
     int result=0;
     try {
         if(argc>2) checkpoint();
+        tempoTests();speedTests();
         windowTests();
         database();queueTests();fileTests();themeTests();afterglowTests();barTests();playbackTests();clickTests();loopTests();fontTests();uiTests();
         iconRenderTests();shellIconUpgradeTests();typographyTests();settingsScrollTests();

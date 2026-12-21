@@ -2,5 +2,7 @@
 *.exe binary
 *.ico binary
 *.png binary
-*.pdf binary
+*.apk binary
+*.ttf binary
+*.jar binary
 *.soritheme binary

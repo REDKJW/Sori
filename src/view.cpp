@@ -186,7 +186,8 @@ void App::controls() {
         hit(subArea,sub,open).tooltip=false;
     }
     bool tight=W<930;
-    float step=tight?31.f:39.f;
+    // Reserve room for the seek rail when both jump buttons are visible.
+    float step=(tight?31.f:39.f)-(opts.showJumps?1.f:0.f);
     float x=start;
     auto ctl=[&](Part part,wchar_t code,Str tip,Fn fn,bool active=false,int size=17) {
         glyph({x,y-20,step,40},code,tip,move(fn),active,size,part,&bar);x+=step;
@@ -217,7 +218,26 @@ void App::controls() {
     x+=2*r+6;
     if(opts.showJumps) jumpButton(opts.right);
     ctl(Part::Next,0xe893,L"다음 곡",[this]{advance();},false,19);
-    ctl(Part::Stop,0xe71a,L"정지",[this]{stop();},false,15);
+    rateButton={x,y-20,tight?48.f:54.f,40};
+    {
+        const auto palette=bar.at(rateButton);
+        Box pill=rateButton.inset(2);
+        pill.y+=4; pill.h-=8;
+        bool active=rateChoice>=0||rateIndex!=normalRate,hover=rateButton.has(mouseX,mouseY);
+        float round=radius(Part::Icon,pill,8);
+        if(active) fill(pill,palette.accent,round,.15f);
+        if(hover) fill(pill,palette.text,round,.09f);
+        auto label=playbackRates[rateIndex].label;
+        text(label,rateButton,tight?13:14,active?palette.accent:hover?palette.text:palette.sub,700,1);
+        outline(Part::Icon,pill,8);
+        hit(rateButton,Str(L"재생 속도  ")+label,[this]{
+            rateChoice=rateIndex;
+            focus=-1;
+            hoverSince=0;
+            refresh();
+        });
+        x+=rateButton.w;
+    }
     ctl(Part::Repeat,q.repeat==2?0xe8ed:0xe8ee,q.repeat==2?L"한 곡 반복":q.repeat?L"전체 반복":L"반복 꺼짐",[this]{
         auto next=lib; next.queue.repeat=(q.repeat+1)%3;
         if(commit(move(next),Store::Session)) note(q.repeat==2?L"한 곡 반복":q.repeat?L"전체 반복":L"반복 꺼짐");
@@ -269,6 +289,28 @@ void App::controls() {
     slider({volumeX+42,y-17,W-pad-volumeX-(tight?45.f:90.f),34},prefs.volume/100.f,2,L"음량 "+to_wstring(prefs.volume)+L"%",ink);
     Box level{W-pad-43,y-14,44,28};
     if(!tight) text(to_wstring(prefs.volume)+L"%",level,13,bar.at(level).text,400,2);
+}
+void App::ratePicker() {
+    // The first click outside the strip closes it without seeking or pausing.
+    hits.clear();
+    hit({0,0,W,H},L"",[this]{setRate(-1);}).tooltip=false;
+    const float step=min(57.f,(W-2*pad-16)/rateCount);
+    const float width=step*rateCount+16;
+    const float x=clamp(rateButton.x+rateButton.w/2-width/2,pad,W-width-pad);
+    Box menu{x,barY-65,width,56};
+    fill({x,menu.y+3,width,56},0x000000,13,.16f);
+    fill(menu,c.bar,13);
+    edge(menu,c.rule,13);
+    for(int i=0;i<rateCount;++i) {
+        Box item{x+8+i*step,menu.y+8,step,40};
+        auto face=item.inset(2);
+        bool active=i==rateIndex;
+        if(active) fill(face,c.primary,9);
+        else if(item.has(mouseX,mouseY)) fill(face,c.hover,9);
+        if(i==rateChoice&&!active) edge(face,c.accent,9,1.5f);
+        text(playbackRates[i].label,item,14,active?c.onPrimary:c.text,700,1);
+        hit(item,playbackRates[i].label,[this,i]{setRate(i);}).tooltip=false;
+    }
 }
 void App::empty(Str title,Str subtitle,Str action,Fn fn) {
     float room=barY-listY;

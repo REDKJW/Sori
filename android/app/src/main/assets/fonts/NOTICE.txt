@@ -1,0 +1,9 @@
+Sori Android — bundled typefaces
+Noto Sans KR VF 2.04 © 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'.
+Noto Serif KR VF 2.02 © 2017-2023 Adobe (http://www.adobe.com/).
+Great Vibes Copyright 2010 The Great Vibes Pro Project Authors (https://github.com/googlefonts/great-vibes).
+Jost Copyright 2020 The Jost Project Authors (https://github.com/indestructible-type/Jost).
+Original font binaries, redistributed under the SIL Open Font License 1.1.
+Each font's OFL text is included in this folder. Latin typefaces are from
+https://github.com/google/fonts/tree/main/ofl/greatvibes and https://github.com/google/fonts/tree/main/ofl/jost.
+Korean fonts are the locally installed, unmodified Noto variable fonts.
