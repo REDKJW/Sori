@@ -31,8 +31,7 @@ fun MainActivity.rateButton(): View {
 
 fun rateGrid(widthDp: Int, largeText: Boolean): List<List<PlaybackRate>> {
     val all=PlaybackRate.entries
-    return if (widthDp>=if(largeText) 550 else 438) listOf(all)
-        else listOf(all.take(3),all.drop(3))
+    return if (widthDp>=if(largeText) 624 else 496) listOf(all) else all.chunked(4)
 }
 
 // Keep the popup outside the list and album layout. Opening it must not
@@ -41,7 +40,7 @@ private fun MainActivity.openRates() {
     if (ratePopup!=null || bottom.width==0) return
     val density=resources.displayMetrics.density
     val large=resources.configuration.fontScale>1.25f
-    val widthDp=minOf((bottom.width/density).toInt()-24,if (large) 584 else 476)
+    val widthDp=minOf((bottom.width/density).toInt()-24,if (large) 664 else 544)
     val grid=rateGrid(widthDp,large)
     val width=dp(minOf(widthDp,if (grid.size==1) widthDp else 344))
     val height=dp(16+grid.size*52)
@@ -77,8 +76,10 @@ private fun MainActivity.openRates() {
     val keys=View.OnKeyListener { view,code,event ->
         val index=options.indexOf(view).takeIf { it>=0 } ?: current.ordinal
         val target=when(code) {
-            KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_UP -> index-1
-            KeyEvent.KEYCODE_DPAD_RIGHT,KeyEvent.KEYCODE_DPAD_DOWN -> index+1
+            KeyEvent.KEYCODE_DPAD_LEFT -> index-1
+            KeyEvent.KEYCODE_DPAD_RIGHT -> index+1
+            KeyEvent.KEYCODE_DPAD_UP -> index-if (grid.size==2) 4 else 1
+            KeyEvent.KEYCODE_DPAD_DOWN -> index+if (grid.size==2) 4 else 1
             KeyEvent.KEYCODE_TAB -> if (event.isShiftPressed) index-1 else index+1
             KeyEvent.KEYCODE_MOVE_HOME -> 0
             KeyEvent.KEYCODE_MOVE_END -> options.lastIndex

@@ -11,10 +11,11 @@
 /output/*
 !/output/android/
 /output/android/*
-!/output/android/Sori-1.3.1-release.apk
+!/output/android/Sori-1.4.1-release.apk
 !/output/windows/
 /output/windows/*
 !/output/windows/Sori.exe
+!/output/windows/NOTICE.txt
 !/output/windows/themes/
 /output/windows/themes/**
 !/output/windows/themes/테마 - 컨템포러리.soritheme

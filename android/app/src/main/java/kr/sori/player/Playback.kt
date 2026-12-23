@@ -13,12 +13,21 @@ class Playback : Service() {
     inner class Local : Binder() { val service get() = this@Playback }
     override fun onBind(intent: Intent) = Local()
     lateinit var vault: Vault
-    lateinit var docs: Documents
+    val hasVault get()=::vault.isInitialized
+    private val initialCommands=ArrayDeque<String>()
+    val docs get()=vault.docs
+    private var destroyed=false
+    private var opened=false
+    private var whenOpen: ((Boolean)->Unit)?=null
+    fun whenReady(listener: ((Boolean)->Unit)?) {
+        whenOpen=listener
+        if (opened) listener?.invoke(::vault.isInitialized)
+    }
     val imports=AudioImports(this)
     private val tempo=SessionRate()
     val rate get()=tempo.selected
     val q get() = vault.queue
-    val song get() = vault.songs[q.current?.song]
+    val song get() = q.current?.let { vault.songs[it.song] }
     val prefs get() = vault.settings
     var change: (() -> Unit)? = null
     var error = ""
@@ -32,8 +41,9 @@ class Playback : Service() {
         private set
     private val jobs = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
-    private val pauseTimeout = Runnable { if (!playing && !loading) stopSelf() }
-    private var generation = 0
+    private val pauseTimeout = Runnable { if (!playing && !loading) finishAudio() }
+    private var restartAfterSeek=false
+    @Volatile private var generation = 0
     private var media: MediaPlayer? = null
     private var foreground = false
     private var seeking = false
@@ -43,16 +53,160 @@ class Playback : Service() {
     private lateinit var session: MediaSession
     private val attributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
         .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build()
-    private val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-        .setAudioAttributes(attributes).setWillPauseWhenDucked(true)
-        .setOnAudioFocusChangeListener { if (it < 0) pause() }.build()
+    private var focus:AudioFocusRequest?=null
+    private val policy=FocusPolicy()
+    private var focusVersion=0
+    private var interruptedOutput:Int?=null
+    private var lastRoute:Int?=null
+    private var retryEq=false
+    private val resumeRoute=ResumeRoute()
+    private var routeDeadline=0L
+    private val checkOutput=object:Runnable {
+        override fun run() {
+            if (!resumeRoute.checking) return
+            media?.let { routed(it,SystemClock.uptimeMillis()>=routeDeadline) }
+            if (resumeRoute.checking) main.postDelayed(this,50)
+        }
+    }
+    private fun cancelRouteCheck() {
+        main.removeCallbacks(checkOutput)
+        resumeRoute.expect(null)
+    }
+    private fun routed(player:MediaPlayer,expired:Boolean=false) {
+        if (player!==media || !playing || restartAfterSeek || loading) return
+        val actual=player.routedDevice?.id
+        if (resumeRoute.checking) {
+            when (resumeRoute.check(actual,expired)) {
+                RouteDecision.WAIT -> return
+                RouteDecision.PAUSE -> { pause();return }
+                RouteDecision.ALLOW -> { cancelRouteCheck();applyVolume() }
+            }
+        }
+        if (actual==null) return
+        val changed=lastRoute!=actual
+        lastRoute=actual
+        if ((changed || retryEq) && eqUnavailable && preset!=Preset.OFF) {
+            retryEq=false
+            applyEqualizer(player)
+            applyVolume()
+            change?.invoke()
+        } else retryEq=false
+    }
+    private var trackGain=TrackGain()
+    private var equalizer:android.media.audiofx.Equalizer?=null
+    private var eqBoost=0
+    var eqUnavailable=false
+        private set
+    val preset get()=Preset.entries.find { it.name==prefs.getString("eq",null) } ?: Preset.OFF
+    val alertMode get()=AlertMode.entries.find { it.name==prefs.getString("alertMode",null) } ?: AlertMode.DUCK
+    private fun abandon() {
+        focusVersion++
+        interruptedOutput=null
+        policy.cancel()
+        focus?.let { audio.abandonAudioFocusRequest(it) }
+        focus=null
+    }
+    private fun requestFocus():Boolean {
+        if (focus!=null && !policy.waiting) return true
+        abandon()
+        val ticket=focusVersion
+        val request=AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(attributes).setWillPauseWhenDucked(alertMode!=AlertMode.DUCK)
+            .setOnAudioFocusChangeListener({ event ->
+                if (ticket==focusVersion && focus!=null && !destroyed) focusChanged(event)
+            },main).build()
+        if (runCatching { audio.requestAudioFocus(request) }.getOrNull()!=AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+            return false
+        focus=request
+        return true
+    }
+    private fun focusChanged(event:Int) {
+        val action=when (event) {
+            AudioManager.AUDIOFOCUS_GAIN -> policy.gain()
+            AudioManager.AUDIOFOCUS_LOSS,AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK ->
+                policy.loss(alertMode,event==AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK,
+                    event==AudioManager.AUDIOFOCUS_LOSS,playing)
+            else -> return
+        }
+        // System ducking normally sends no callback. Attenuate manually only
+        // when a CAN_DUCK callback explicitly delegates that work to us.
+        when (action) {
+            FocusAction.LOWER,FocusAction.RESTORE -> applyVolume()
+            FocusAction.PAUSE -> pause()
+            FocusAction.SUSPEND -> pauseForFocus(true)
+            FocusAction.PLAY -> {
+                val previous=interruptedOutput
+                interruptedOutput=null
+                if (previous!=null && audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).none { it.id==previous })
+                    pause()
+                else {
+                    resumeRoute.expect(previous)
+                    play()
+                    if (!playing && !loading) cancelRouteCheck()
+                }
+            }
+            FocusAction.WAIT -> Unit
+        }
+    }
+    fun setAlertMode(mode:AlertMode) {
+        if (mode==alertMode) return
+        prefs.edit().putString("alertMode",mode.name).apply()
+        val active=playing || loading
+        abandon()
+        if (active && !requestFocus()) { pause();toast("다른 앱이 소리를 사용 중입니다.") }
+        applyVolume()
+    }
+    fun setNormalization(enabled:Boolean) {
+        prefs.edit().putBoolean("normalize",enabled).apply()
+        applyVolume()
+    }
+    fun setPreset(next:Preset) {
+        prefs.edit().putString("eq",next.name).apply()
+        eqUnavailable=false
+        if (!loading) media?.let { applyEqualizer(it);applyVolume() }
+    }
+    private fun closeEqualizer() {
+        equalizer?.let { effect ->
+            runCatching { effect.setEnabled(false) }
+            runCatching { effect.release() }
+        }
+        equalizer=null
+        eqBoost=0
+    }
+    private fun applyEqualizer(player:MediaPlayer) {
+        closeEqualizer()
+        val choice=preset
+        if (choice==Preset.OFF) return
+        try {
+            require(player.audioSessionId>0)
+            val eq=android.media.audiofx.Equalizer(0,player.audioSessionId)
+            equalizer=eq
+            val range=eq.bandLevelRange
+            val bands=eq.numberOfBands.toInt()
+            check(eq.hasControl() && bands in 1..128 && range.size>=2)
+            for (band in 0 until bands) {
+                val i=band.toShort()
+                val level=choice.level(eq.getCenterFreq(i)/1000.0,range[0].toInt(),range[1].toInt())
+                eq.setBandLevel(i,level.toShort())
+                eqBoost=maxOf(eqBoost,eq.getBandLevel(i).toInt())
+            }
+            applyVolume()
+            check(eq.setEnabled(true)==android.media.audiofx.AudioEffect.SUCCESS && eq.enabled)
+            eqUnavailable=false
+        } catch (_:RuntimeException) {
+            closeEqualizer()
+            if (!eqUnavailable) toast("현재 출력에서는 EQ를 적용할 수 없습니다. 재생을 계속합니다.")
+            eqUnavailable=true
+        }
+    }
     private val unplugged = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) { pause() }
     }
     private var device: AudioDeviceInfo? = null
     private val devices = object : AudioDeviceCallback() {
         override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) {
-            if (removed.any { it.id == device?.id || it.id == media?.routedDevice?.id }) {
+            if (removed.any { it.id==interruptedOutput || it.id == device?.id || it.id == media?.routedDevice?.id }) {
                 pause()
                 device = null
                 change?.invoke()
@@ -70,14 +224,45 @@ class Playback : Service() {
     fun output(d: AudioDeviceInfo?) {
         pause()
         if (media?.setPreferredDevice(d) == false) toast("이 출력은 선택할 수 없습니다.")
-        else device = d
+        else {
+            device = d
+            retryEq=eqUnavailable
+        }
         change?.invoke()
     }
 
     override fun onCreate() {
         super.onCreate()
-        vault = Vault(this)
-        docs = Documents(contentResolver,java.io.File(filesDir,"shared"))
+        Storage.io.execute {
+            val result=runCatching { Vault(applicationContext) }
+            main.post {
+                if (destroyed) return@post
+                opened=true
+                result.onSuccess { store ->
+                    vault=store
+                    vault.saveError=::toast
+                    vault.libraryChanged={ old,new ->
+                        if (old.songs!==new.songs) {
+                            val invalid=q.rows.filter { it.song !in new.songs }.mapTo(hashSetOf()) { it.id }
+                            if (invalid.isNotEmpty()) remove(invalid)
+                            val current=song
+                            if (current!=null && old.songs[current.id]?.uri!=current.uri) stop()
+                        }
+                    }
+                    publish()
+                    main.postDelayed(checkpoint,5000)
+                    if (initialCommands.isNotEmpty()) {
+                        while (initialCommands.isNotEmpty()) runCommand(initialCommands.removeFirst())
+                        if (!foreground) stopSelf()
+                    }
+                }.onFailure {
+                    initialCommands.clear()
+                    stopSelf()
+                    toast("보관함을 열 수 없습니다. 파일을 보존했습니다.")
+                }
+                whenOpen?.invoke(result.isSuccess)
+            }
+        }
         audio = getSystemService(AudioManager::class.java)
         val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(unplugged,filter,RECEIVER_EXPORTED)
@@ -100,8 +285,6 @@ class Playback : Service() {
             })
             setSessionActivity(openApp())
         }
-        publish()
-        main.postDelayed(checkpoint,5000)
     }
 
     private fun openApp() = PendingIntent.getActivity(this,0,
@@ -124,12 +307,21 @@ class Playback : Service() {
         return n.build()
     }
     override fun onStartCommand(intent: Intent?,flags: Int,id: Int): Int {
-        when (intent?.action) {
+        val action=intent?.action
+        if (action=="previous" || action=="next" || action=="toggle") {
+            if (hasVault) runCommand(action)
+            else if (!opened) initialCommands.addLast(action)
+            else stopSelfResult(id)
+        } else if (!hasVault) stopSelfResult(id)
+        return START_NOT_STICKY
+    }
+    private fun runCommand(action:String) {
+        if (song==null) return
+        when (action) {
             "previous" -> previous()
             "next" -> next()
             "toggle" -> toggle()
         }
-        return START_NOT_STICKY
     }
     private fun publish() {
         val item = song
@@ -157,22 +349,37 @@ class Playback : Service() {
                 PlaybackState.ACTION_SKIP_TO_PREVIOUS or PlaybackState.ACTION_SEEK_TO or speedAction)
             .setState(state,q.pos,tempo.reported(playing)).build())
     }
-    private fun begin(): Boolean = try {
+    private fun begin(): Boolean {
+        main.removeCallbacks(pauseTimeout)
         if (!foreground) {
-            startService(Intent(this,Playback::class.java))
-            startForeground(7,notification())
-            foreground = true
+            try {
+                checkNotNull(startForegroundService(Intent(this,Playback::class.java)))
+            } catch (e:RuntimeException) {
+                android.util.Log.w("Sori","Playback start denied",e)
+                error="재생 서비스를 시작할 수 없습니다. 앱에서 재생을 다시 눌러 주세요."
+                return false
+            }
+            try {
+                startForeground(7,notification())
+                foreground=true
+            } catch (e:RuntimeException) {
+                android.util.Log.w("Sori","Foreground promotion failed",e)
+                stopSelf()
+                error="백그라운드 재생을 시작할 수 없습니다. 앱에서 다시 시도하세요."
+                return false
+            }
         }
-        check(audio.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
-        true
-    } catch (_: Exception) {
-        error = "재생을 시작할 수 없습니다. 앱을 열고 다시 시도하세요."
-        finishAudio()
-        false
+        if (!requestFocus()) {
+            android.util.Log.i("Sori","Audio focus unavailable")
+            error="다른 앱이 소리를 사용 중입니다. 잠시 후 다시 재생하세요."
+            main.postDelayed(pauseTimeout,10*60*1000L)
+            return false
+        }
+        return true
     }
     private fun finishAudio() {
         main.removeCallbacks(pauseTimeout)
-        audio.abandonAudioFocusRequest(focus)
+        abandon()
         if (foreground) stopForeground(STOP_FOREGROUND_REMOVE)
         foreground = false
         getSystemService(NotificationManager::class.java).cancel(7)
@@ -211,7 +418,7 @@ class Playback : Service() {
     fun chooseRate(next: PlaybackRate) {
         if (next==rate) return
         position()
-        if (!tempo.choose(next,playing,::applyRate)) unsupported(next)
+        if (!tempo.choose(next,playing && !restartAfterSeek,::applyRate)) unsupported(next)
         scheduleLoop()
         publishState()
         change?.invoke()
@@ -227,11 +434,17 @@ class Playback : Service() {
     fun changed() { save(); publish(); change?.invoke() }
     private fun release() {
         generation++
+        cancelRouteCheck()
+        lastRoute=null
+        retryEq=false
         main.removeCallbacks(loop)
+        closeEqualizer()
+        trackGain=TrackGain()
         media?.release()
         media = null
         tempo.newTrack()
         seeking = false
+        restartAfterSeek=false
         pending = null
         playing = false
         loading = false
@@ -278,15 +491,18 @@ class Playback : Service() {
         applyVolume()
     }
     private fun applyVolume() {
-        val v = if (prefs.getBoolean("muted",false)) 0f else prefs.getInt("volume",65).coerceIn(0,100)/100f
+        val v=if (resumeRoute.checking) 0f else trackGain.scale(prefs.getInt("volume",65),prefs.getBoolean("muted",false),
+            prefs.getBoolean("normalize",false),eqBoost,policy.ducked)
         media?.setVolume(v,v)
     }
     fun toggle() { if (playing || loading) pause() else play() }
     fun play() {
-        if (loading || playing || song == null) return
+        if (!::vault.isInitialized || loading || playing || song == null) return
         error = ""
         if (media == null) { load(true); return }
-        if (begin()) startReady()
+        if (begin()) {
+            if (seeking) { playing=true;restartAfterSeek=true } else startReady()
+        }
         changed()
     }
     private fun startReady() {
@@ -297,21 +513,32 @@ class Playback : Service() {
             if (!tempo.start(::applyRate)) unsupported(requested)
             p.start()
             playing = true
+            if (resumeRoute.checking) {
+                routeDeadline=SystemClock.uptimeMillis()+1000
+                main.postDelayed(checkOutput,50)
+            }
+            routed(p)
+            if (!playing) return
             scheduleLoop()
         }.onFailure { fail(false) }
     }
-    fun pause() {
+    fun pause()=pauseForFocus(false)
+    private fun pauseForFocus(transient:Boolean) {
+        if (!::vault.isInitialized) return
+        // A paused MediaPlayer may no longer report its old route. Remember
+        // the output so a disconnected headset never resumes on the speaker.
+        cancelRouteCheck()
+        if (transient) interruptedOutput=media?.routedDevice?.id ?: lastRoute ?: device?.id
         if (loading) release()
         else if (playing) {
-            media?.pause()
+            if (!restartAfterSeek) media?.pause()
+            restartAfterSeek=false
             position()
             playing = false
         }
-        audio.abandonAudioFocusRequest(focus)
-        publish()
+        if (!transient) abandon()
+        // Only an automatic resume waits for focus. A user pause cancels it.
         if (foreground) {
-            stopForeground(STOP_FOREGROUND_DETACH)
-            foreground = false
             main.removeCallbacks(pauseTimeout)
             main.postDelayed(pauseTimeout,10*60*1000L)
         }
@@ -361,6 +588,7 @@ class Playback : Service() {
         changed()
     }
     private fun load(autoPlay: Boolean, automatic: Boolean = false) {
+        if (policy.waiting) abandon()
         release()
         val item = song ?: return stop()
         if (!automatic) failed.clear()
@@ -371,13 +599,16 @@ class Playback : Service() {
         val ticket = generation
         changed()
         jobs.execute {
-            val result = runCatching { docs.audio(item) }
+            val (gain,result)=readCurrentAudio({ ticket==generation },
+                { docs.tags(item) { ticket!=generation }.gain },{ docs.audio(item) }) ?: return@execute
             main.post {
                 val fd = result.getOrNull()
                 if (ticket != generation) { fd?.close(); return@post }
                 try {
+                    trackGain=gain
                     val p = MediaPlayer()
                     media = p
+                    p.addOnRoutingChangedListener(AudioRouting.OnRoutingChangedListener { routed(p) },main)
                     p.setAudioAttributes(attributes)
                     p.setWakeMode(this,PowerManager.PARTIAL_WAKE_LOCK)
                     device?.let { p.preferredDevice = it }
@@ -391,12 +622,17 @@ class Playback : Service() {
                                 seeking = true
                                 p.seekTo(target,MediaPlayer.SEEK_CLOSEST)
                             } else if (loading) { loading = false; startReady(); changed() }
-                            else if (playing) { position(); scheduleLoop(); publishState() }
+                            else if (playing && restartAfterSeek) {
+                                restartAfterSeek=false
+                                startReady()
+                                publishState()
+                            } else if (playing) { position(); scheduleLoop(); publishState() }
                         }
                     }
                     p.setOnPreparedListener {
                         if (ticket != generation) return@setOnPreparedListener
                         failed.clear()
+                        applyEqualizer(p)
                         if (q.pos > 0) {
                             seeking = true
                             p.seekTo(q.pos,MediaPlayer.SEEK_CLOSEST)
@@ -404,7 +640,10 @@ class Playback : Service() {
                     }
                     p.setOnCompletionListener {
                         if (ticket == generation && playing) {
-                            if (b >= 0) { seek(a,false); it.start() } else next(true)
+                            if (seeking || b >= 0) {
+                                restartAfterSeek=true
+                                if (!seeking) seek(a,false)
+                            } else next(true)
                         }
                     }
                     requireNotNull(fd).use { p.setDataSource(it.fileDescriptor) }
@@ -418,11 +657,19 @@ class Playback : Service() {
     }
     override fun onDestroy() {
         imports.close()
-        position()
-        save()
+        destroyed=true
+        whenOpen=null
+        if (::vault.isInitialized) {
+            vault.close()
+            vault.saveError=null
+            vault.libraryChanged=null
+            position()
+            save()
+        }
         release()
         finishAudio()
-        main.removeCallbacksAndMessages(null)
+        // Pending file hand-offs must still run to close their descriptors.
+        main.removeCallbacks(checkpoint)
         jobs.shutdown()
         session.release()
         audio.unregisterAudioDeviceCallback(devices)

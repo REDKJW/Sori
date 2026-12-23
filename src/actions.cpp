@@ -2,6 +2,7 @@
 
 namespace sori {
 App::~App() {
+    if(hwnd) DestroyWindow(hwnd);
     if(editBg) DeleteObject(editBg);
     if(editFont) DeleteObject(editFont);
 }
@@ -43,9 +44,9 @@ vector<Str> chooseFiles(HWND hwnd,bool lyrics,bool multiple,bool theme) {
         FOS_NODEREFERENCELINKS|(multiple?FOS_ALLOWMULTISELECT:0));
     COMDLG_FILTERSPEC spec=theme?COMDLG_FILTERSPEC{L"Sori 테마 (*.soritheme)",L"*.soritheme"}:
         lyrics?COMDLG_FILTERSPEC{L"로컬 가사 (LRC, TXT)",L"*.lrc;*.txt"}:
-        COMDLG_FILTERSPEC{L"MP3 오디오",L"*.mp3"};
+        COMDLG_FILTERSPEC{L"음원 파일",L"*.mp3;*.flac;*.wav;*.m4a;*.aac;*.ogg;*.opus"};
     dlg->SetFileTypes(1,&spec);
-    dlg->SetTitle(theme?L"테마 불러오기":lyrics?L"가사 파일 연결":multiple?L"MP3 파일 추가":L"음원 다시 연결");
+    dlg->SetTitle(theme?L"테마 불러오기":lyrics?L"가사 파일 연결":multiple?L"음원 파일 추가":L"음원 다시 연결");
     if(FAILED(dlg->Show(hwnd))) return result;
     ComPtr<IShellItemArray> items;
     if(FAILED(dlg->GetResults(&items))) return result;
@@ -62,11 +63,34 @@ void App::note(Str message,Str detail,int ms) {
     notice=move(message); details=move(detail);
     noticeEnd=GetTickCount64()+ms; refresh();
 }
-void App::show(const Str& message,UINT flags) {
-    MessageBoxW(hwnd,message.c_str(),L"Sori  ·  로컬 MP3 플레이어",flags|MB_OK);
+App::NativeDialog::~NativeDialog() {
+    if(--owner.dialogDepth||!owner.hwnd) return;
+    if(owner.closeDeferred) {
+        owner.closeDeferred=false;
+        PostMessageW(owner.hwnd,WM_CLOSE,0,0);
+    }
+    if(owner.readyDeferred) {
+        owner.readyDeferred=false;
+        PostMessageW(owner.hwnd,Ready,0,0);
+    }
+}
+vector<Str> App::pickFiles(bool lyrics,bool multiple,bool theme) {
+    if(closePending) return {};
+    NativeDialog dialog(*this);
+    auto paths=chooseFiles(hwnd,lyrics,multiple,theme);
+    return closePending?vector<Str>{}:move(paths);
+}
+int App::message(const Str& content,const Str& title,UINT flags) {
+    if(closePending) return IDCANCEL;
+    NativeDialog dialog(*this);
+    auto result=MessageBoxW(hwnd,content.c_str(),title.c_str(),flags);
+    return closePending?IDCANCEL:result;
+}
+void App::show(const Str& content,UINT flags) {
+    message(content,L"Sori  ·  로컬 오디오 플레이어",flags|MB_OK);
 }
 bool App::confirm(const Str& msg,const Str& title) {
-    return MessageBoxW(hwnd,msg.c_str(),title.c_str(),MB_ICONQUESTION|MB_OKCANCEL|MB_DEFBUTTON2)==IDOK;
+    return message(msg,title,MB_ICONQUESTION|MB_OKCANCEL|MB_DEFBUTTON2)==IDOK;
 }
 bool App::save(int parts,bool silent) {
     if(!store.writable()) return true; // explicit temporary mode
@@ -89,27 +113,77 @@ bool App::commit(Library&& next,int parts) {
     sessionDirty=false;
     lib=move(next); setGain(); refresh(); return true;
 }
+bool App::commitTrackPrefs(Track next) {
+    if(store.writable()&&!store.saveTrackPrefs(next)) {
+        note(L"곡 설정을 저장하지 못했습니다. 변경 전 상태를 유지합니다.",{},9000);
+        return false;
+    }
+    lib.songs.at(next.id)=move(next);
+    refresh();
+    return true;
+}
+bool App::commitPlaylist(Playlist next,bool remove) {
+    if(store.writable()&&!store.savePlaylist(next,remove)) {
+        note(L"플레이리스트를 저장하지 못했습니다. 변경 전 상태를 유지합니다.",{},9000);
+        return false;
+    }
+    if(remove) lib.lists.erase(next.id);
+    else {
+        lib.serial=max(lib.serial,next.id);
+        for(auto& row:next.rows) lib.serial=max(lib.serial,row.id);
+        lib.lists[next.id]=move(next);
+    }
+    refresh();
+    return true;
+}
 void App::loadArt(Id id) {
-    if(!id || covers.contains(id)||fetching.contains(id)) return;
+    if(!id) return;
+    visibleArt.insert(id);
+    if(covers.contains(id)) {lastArtUse[id]=++artClock;return;}
+    if(fetching.contains(id)) return;
+    if(auto it=retryArt.find(id);it!=retryArt.end()) {
+        if(GetTickCount64()<it->second) return;
+        retryArt.erase(it);
+    }
     auto t=lib.songs.at(id); fetching.insert(id);
-    worker.submit([this,t,rev=revisions[id]]{
+    worker.submitArt(id,[this,t,rev=revisions[id]]{
         Art a;
-        try { a=cover(t,480); } catch(...) {}
-        worker.done([this,id=t.id,rev,a]{
+        bool failedRead=false;
+        try { a=cover(t,480); } catch(...) {failedRead=true;}
+        worker.done([this,id=t.id,rev,a,failedRead]{
             if(rev!=revisions[id]) return;
             fetching.erase(id);
             if(!lib.songs.contains(id)) return;
-            if(covers.size()>80) { covers.clear(); bitmaps.clear(); }
-            covers[id]=a; refresh();
+            if(failedRead) {
+                retryArt[id]=GetTickCount64()+2500;
+                return;
+            }
+            // Evict one old cover, preserving the current track and visible rows.
+            while(covers.size()>=80) {
+                Id victim=0;
+                for(auto& [key,image]:covers)
+                    if(key!=q.current()&&!visibleArt.contains(key)&&
+                       (!victim||lastArtUse[key]<lastArtUse[victim])) victim=key;
+                if(!victim) break;
+                covers.erase(victim); bitmaps.erase(victim); lastArtUse.erase(victim);
+            }
+            covers[id]=a; lastArtUse[id]=++artClock;
+            refresh();
         });
     },id==q.current());
 }
 void App::loadLyrics() {
     ++lyricToken; words={}; lyricError.clear(); lyricHeights.clear(); follow=true; lyricScroll=0;
-    if(!song()||song()->lyrics.empty()) return;
+    if(hiddenLyrics!=q.current()) hiddenLyrics=0;
+    if(!song()) return;
     worker.submit([this,t=*song(),token=lyricToken]{
         Words w; Str error;
-        try { w=parseLyrics(t.lyrics,t.cp); } catch(Error& e) { error=e.why; }
+        if(!t.lyrics.empty()) {
+            try { w=parseLyrics(t.lyrics,t.cp); } catch(Error& e) { error=e.why; }
+        }
+        if(w.lines.empty()) {
+            try { w=embeddedWords(t); } catch(const Error&) {}
+        }
         worker.done([this,token,w=move(w),error]() mutable {
             if(token!=lyricToken) return;
             words=move(w); lyricError=error; refresh();
@@ -119,7 +193,7 @@ void App::loadLyrics() {
 void App::attachLyrics() {
     auto id=q.current();
     if(!id) return;
-    auto paths=chooseFiles(hwnd,true,false);
+    auto paths=pickFiles(true,false);
     if(paths.empty()) return;
     int cp=0;
     while(true) {
@@ -139,14 +213,13 @@ void App::attachLyrics() {
             if(!confirm(msg+L"CP949로 다시 읽으시겠습니까?",L"가사 미리보기")) return;
             cp=949; continue;
         }
-        int result=MessageBoxW(hwnd,(msg+L"예  ·  이 가사 연결\n아니요  ·  "+
+        int result=message((msg+L"예  ·  이 가사 연결\n아니요  ·  "+
             (cp?L"자동 감지":L"CP949")+L"로 미리보기\n취소  ·  기존 연결 유지").c_str(),L"가사 미리보기",MB_YESNOCANCEL);
-        if(result==IDCANCEL) return;
+        if(result!=IDYES&&result!=IDNO) return;
         if(result==IDNO) {cp=cp?0:949; continue;}
         if(!lib.songs.contains(id)) return;
-        auto next=lib;
-        auto& t=next.songs.at(id); t.lyrics=paths[0]; t.cp=cp;
-        if(commit(move(next),Store::Catalog)&&q.current()==id) loadLyrics();
+        auto t=lib.songs.at(id); t.lyrics=paths[0]; t.cp=cp;
+        if(commitTrackPrefs(move(t))&&q.current()==id) {hiddenLyrics=0;loadLyrics();}
         return;
     }
 }
@@ -164,22 +237,26 @@ void App::import(vector<Str> files) {
         }
         worker.done([this,batch=move(batch),errors=move(errors)]() mutable {
             --inFlight;
-            auto next=lib;
+            Id serial=lib.serial;
+            std::map<Id,Track> additions;
             int duplicate=0,added=0;
             std::map<Str,Id> ids,paths;
             for(auto& [id,s]:lib.songs) {ids[s.fileId]=id; paths[lower(s.path)]=id;}
             for(auto& t:batch) {
                 if(auto it=ids.find(t.fileId);it!=ids.end()) {
-                    auto& old=next.songs.at(it->second);
+                    auto& old=lib.songs.contains(it->second)?lib.songs.at(it->second):additions.at(it->second);
                     if(t.stamp!=old.stamp||t.size!=old.size) errors.push_back(nameOf(t.path)+L"  ·  변경된 파일입니다. 다시 연결하세요.");
                     else ++duplicate;
                     continue;
                 }
                 if(paths.contains(lower(t.path))) {errors.push_back(nameOf(t.path)+L"  ·  다른 파일로 교체되었습니다. 다시 연결하세요."); continue;}
-                t.id=next.newId(); ids[t.fileId]=t.id; paths[lower(t.path)]=t.id;
-                next.songs.emplace(t.id,move(t)); ++added;
+                t.id=++serial; ids[t.fileId]=t.id; paths[lower(t.path)]=t.id;
+                additions.emplace(t.id,move(t)); ++added;
             }
-            if(added&&!commit(move(next),Store::Catalog)) return;
+            if(added&&store.writable()&&!store.upsertSongs(additions)) {
+                note(L"추가한 곡을 저장하지 못했습니다. 기존 보관함을 유지합니다.",{},9000);return;
+            }
+            lib.songs.merge(additions);lib.serial=serial;
             Str summary=to_wstring(added)+L"곡 추가  ·  중복 "+to_wstring(duplicate)+L"  ·  읽기 실패 "+to_wstring(errors.size());
             Str detail;
             for(auto& s:errors) detail+=s+L"\r\n";
@@ -190,7 +267,7 @@ void App::import(vector<Str> files) {
     });
 }
 void App::relink(Id id) {
-    auto path=chooseFiles(hwnd,false,false);
+    auto path=pickFiles(false,false);
     if(path.empty()||!lib.songs.contains(id)) return;
     try {
         auto t=inspect(path.front());
@@ -203,12 +280,13 @@ void App::relink(Id id) {
             L"\n\n선택   "+t.title+L"  ·  "+clockText(t.ms)+L"\n"+t.path+L"\n\n"+
             (different?L"다른 파일이거나 내용이 바뀌었습니다. 재생 위치가 초기화됩니다.":L"동일한 파일입니다.")+L"\n이 파일을 연결할까요?";
         if(!confirm(msg,L"음원 다시 연결")) return;
-        auto next=lib;
         t.id=id; t.fav=old.fav; t.lyrics=old.lyrics; t.cp=old.cp;
-        next.songs[id]=t;
-        if(id==q.current()&&different) next.queue.pos=0;
-        if(!commit(move(next),Store::Catalog)) return;
-        missing.erase(id); ++revisions[id]; covers.erase(id); bitmaps.erase(id); fetching.erase(id);
+        if(store.writable()&&!store.upsertSongs({{id,t}},different?id:0)) {
+            note(L"음원 변경을 저장하지 못했습니다. 기존 연결을 유지합니다.",{},9000);return;
+        }
+        lib.songs.at(id)=move(t);
+        if(id==q.current()&&different) q.pos=0;
+        missing.erase(id); retryArt.erase(id); ++revisions[id]; lastArtUse.erase(id); covers.erase(id); bitmaps.erase(id); fetching.erase(id);
         if(id==q.current()) changed(false,false,true);
         rebuild(); note(L"음원 연결을 변경했습니다.");
     } catch(Error& e) { show(e.why,MB_ICONWARNING); }
@@ -268,7 +346,7 @@ void App::toggle() {
     if(!song()) {
         if(!visible.empty()) startRow(v.anchor&&indexOf(visible,v.anchor)>=0?v.anchor:visible.front().id);
         else if(!q.rows.empty()) {q.select(0); changed(true);}
-        else if(lib.songs.empty()) import(chooseFiles(hwnd));
+        else if(lib.songs.empty()) import(pickFiles());
         else go(Page::Music);
         return;
     }
@@ -324,8 +402,9 @@ void App::jump(int seconds) {
 void App::advance(bool natural,bool skip) {
     if(!q.current()) return;
     if(!skip) failed.clear();
-    if(skip&&failed.size()>=q.rows.size()) {
-        auto count=failed.size(); stop();
+    if(skip&&failed.size()>=q.rows.size()&&
+       std::all_of(q.rows.begin(),q.rows.end(),[&](const Row& r){return failed.contains(r.id);})) {
+        auto count=q.rows.size(); stop();
         note(L"재생을 멈췄습니다. 누락 또는 손상 "+to_wstring(count)+L"곡",{},9000); return;
     }
     // A failed automatic request must not re-open a failed row in repeat mode.
@@ -346,12 +425,13 @@ void App::startRow(Id row) {
     if(v.page==Page::Queue) q.select(indexOf(q.rows,row)); else q.start(visible,i);
     changed(true);
 }
-void App::tick() {
-    auto now=GetTickCount64();
+void App::processPlayback() {
     while(auto event=player.pop()) {
         if(!song()) continue;
         if(event->kind==Event::Started) {
-            state=Playing; failed.clear(); missing.erase(q.current());
+            // First-buffer success cannot clear the previous automatic failures.
+            // A normal end or an explicit retry resets them.
+            state=Playing; missing.erase(q.current());
         } else if(event->kind==Event::Ended) advance(true);
         else if(event->kind==Event::Detached) {
             q.pos=player.position; state=Paused; deviceLost=true;
@@ -369,6 +449,17 @@ void App::tick() {
         }
         refresh();
     }
+}
+void App::tick() {
+    processPlayback();
+    if(rowDrag&&rowDrag->active) updateRowDrag(true);
+    auto now=GetTickCount64();
+    for(auto it=retryArt.begin();it!=retryArt.end();) {
+        if(now<it->second) {++it;continue;}
+        Id id=it->first;
+        it=retryArt.erase(it);
+        if(lib.songs.contains(id)&&(visibleArt.contains(id)||q.current()==id)) loadArt(id);
+    }
     if(state==Playing&&song()) {
         q.pos=player.position;
         if(song()->ms) q.pos=min(song()->ms,q.pos);
@@ -380,20 +471,27 @@ void App::tick() {
 }
 void App::favorite(Id id) {
     if(!lib.songs.contains(id)) return;
-    auto next=lib;
-    auto& t=next.songs.at(id); t.fav=!t.fav;
-    if(commit(move(next),Store::Catalog)) rebuild();
+    auto t=lib.songs.at(id); t.fav=!t.fav;
+    if(commitTrackPrefs(move(t))&&v.page==Page::Favorites) rebuild();
 }
 Rows App::selection() const {
     Rows result;
     for(auto& r:visible) if(v.selected.contains(r.id)) result.push_back(r);
     return result;
 }
+bool App::commitQueue(Queue next) {
+    std::swap(next,q);
+    if(!save(Store::Session)) {
+        std::swap(next,q);
+        return false;
+    }
+    refresh();return true;
+}
 void App::reserve() {
     auto sel=selection(); if(sel.empty()) return;
     bool first=!q.current();
-    auto next=lib; next.queue.reserve(sel);
-    if(!commit(move(next),Store::Session)) return;
+    auto next=q; next.reserve(sel);
+    if(!commitQueue(move(next))) return;
     if(first) changed(false);
     if(v.page==Page::Queue) rebuild();
     note(to_wstring(sel.size())+L"곡을 다음에 재생하도록 예약했습니다.");
@@ -403,57 +501,68 @@ void App::eraseRows() {
     if(selected.empty()) return;
     bool playing=sounding(),paused=state==Paused;
     bool changedRow=false;
-    auto parts=Store::Catalog;
     if(v.page!=Page::Queue&&v.page!=Page::List) {
         Ids songs; for(auto& r:selected) songs.insert(r.song);
         if(!confirm(to_wstring(songs.size())+L"곡을 보관함에서 뺄까요?\n플레이리스트 "+to_wstring(lib.affected(songs))+
             L"개와 대기열에서도 제외됩니다. 원본 파일은 유지됩니다.",L"보관함에서 제거")) return;
         playing=sounding(); paused=state==Paused;
     }
-    auto next=lib;
+    if(v.page==Page::List) {
+        auto list=lib.lists.at(v.list);
+        std::erase_if(list.rows,[&](auto& r){return v.selected.contains(r.id);});
+        if(commitPlaylist(move(list))) {v.selected.clear(); v.anchor=0; rebuild();}
+        return;
+    }
     if(v.page==Page::Queue) {
-        changedRow=next.queue.erase(v.selected); parts=Store::Session;
-    } else if(v.page==Page::List) {
-        std::erase_if(next.lists.at(v.list).rows,[&](auto& r){return v.selected.contains(r.id);});
+        auto next=q;
+        changedRow=next.erase(v.selected);
+        if(!commitQueue(move(next))) return;
     } else {
         Ids ids; for(auto& r:selected) ids.insert(r.song);
-        changedRow=next.forget(ids);
+        Library after;after.queue=q;after.prefs=prefs;
+        changedRow=after.forget(ids);
+        if(store.writable()&&!store.removeSongs(ids,after)) {
+            note(L"보관함에서 곡을 제거하지 못했습니다. 기존 목록을 유지합니다.",{},9000);return;
+        }
+        lib.forget(ids);
+        sessionDirty=false;
+        refresh();
     }
-    if(!commit(move(next),parts)) return;
     if(changedRow) changed(playing&&q.current(),false,paused);
     v.selected.clear(); v.anchor=0; rebuild();
 }
 void App::moveRows(int dir) {
     if(v.sort||!v.query.empty()||v.selected.empty()) {note(L"원래 순서로 돌아가고 검색어를 지운 뒤 이동하세요."); return;}
-    auto next=lib;
-    if(v.page==Page::List) shiftRows(next.lists.at(v.list).rows,v.selected,dir);
-    else if(v.page==Page::Queue) {
-        auto& queue=next.queue;
-        Id current=q.current()?q.rows[q.at].id:0;
-        shiftRows(queue.rows,v.selected,dir);
-        queue.at=indexOf(queue.rows,current);
-        Id rank=0;
-        for(auto& row:queue.rows) row.rank=++rank;
-    } else return;
-    if(commit(move(next),v.page==Page::List?Store::Catalog:Store::Session)) {rebuild();reveal(v.anchor);}
+    if(v.page==Page::List) {
+        auto list=lib.lists.at(v.list);
+        shiftRows(list.rows,v.selected,dir);
+        if(commitPlaylist(move(list))) {rebuild();reveal(v.anchor);}
+        return;
+    }
+    if(v.page!=Page::Queue) return;
+    auto next=q;
+    shiftRows(next.rows,v.selected,dir);
+    next.finishMove(q.current()?q.rows[q.at].id:0);
+    if(next.rows!=q.rows&&commitQueue(move(next))) {rebuild();reveal(v.anchor);}
 }
 void App::addTo(Id list,Rows selected) {
     if(!list) {listName(0,move(selected));return;}
-    auto next=lib;
-    auto& p=next.lists.at(list);
-    for(auto& r:selected) p.rows.push_back({next.newId(),r.song});
-    if(commit(move(next),Store::Catalog)) {
+    auto p=lib.lists.at(list);
+    Id serial=lib.serial;
+    for(auto& r:selected) p.rows.push_back({++serial,r.song});
+    if(commitPlaylist(move(p))) {
         rebuild(); note(L"‘"+lib.lists.at(list).name+L"’에 "+to_wstring(selected.size())+L"곡을 추가했습니다.");
     }
 }
 void App::listName(Id id,Rows selected) {
     prompt=id?L"플레이리스트 이름 변경":L"새 플레이리스트";
     onName=[this,id,selected](Str name){
-        auto next=lib;
-        auto key=id?id:next.newId();
-        auto& l=next.lists[key]; l.id=key; l.name=name;
-        for(auto& r:selected) if(next.songs.contains(r.song)) l.rows.push_back({next.newId(),r.song});
-        if(commit(move(next),Store::Catalog)) {
+        Id serial=lib.serial;
+        auto key=id?id:++serial;
+        auto l=id?lib.lists.at(id):Playlist{};
+        l.id=key; l.name=name;
+        for(auto& r:selected) if(lib.songs.contains(r.song)) l.rows.push_back({++serial,r.song});
+        if(commitPlaylist(move(l))) {
             rebuild();
             if(!id&&selected.empty()) go(Page::List,key);
             else note(L"‘"+name+L"’을 저장했습니다.");
@@ -487,11 +596,13 @@ void App::closeInput(bool apply) {
     refresh();
 }
 namespace {
-UINT popup(HWND hwnd,HMENU menu) {
+UINT popup(App& app,HMENU menu) {
+    App::NativeDialog dialog(app);
+    HWND hwnd=app.hwnd;
     POINT point; GetCursorPos(&point);
     auto result=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON,point.x,point.y,0,hwnd,nullptr);
     DestroyMenu(menu);
-    return result;
+    return app.closePending?0:result;
 }
 Str escapeMenu(const Str& s) {
     Str out; for(auto ch:s) { out+=ch; if(ch==L'&') out+=ch; }
@@ -512,7 +623,7 @@ void App::menu(Id row,bool listOnly) {
     }
     if(listOnly) {
         DestroyMenu(menu);
-        auto choice=popup(hwnd,listsMenu);
+        auto choice=popup(*this,listsMenu);
         if(choice==9) addTo(0,selection());
         else if(choice>=10&&choice-10<keys.size()) addTo(keys[choice-10],selection());
         return;
@@ -525,14 +636,14 @@ void App::menu(Id row,bool listOnly) {
     AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
     AppendMenuW(menu,MF_STRING,7,v.page==Page::Queue?L"대기열에서 제거\tDel":v.page==Page::List?
         L"플레이리스트에서 제거\tDel":L"보관함에서 제거…\tDel");
-    UINT action=popup(hwnd,menu);
+    UINT action=popup(*this,menu);
     if(!lib.songs.contains(id)) return;
     switch(action) {
     case 1: startRow(row);break;
     case 2: reserve();break;
     case 3: favorite(id);break;
     case 4: albumPage(songCopy.albumName());break;
-    case 5: show(songCopy.title+L"\n"+songCopy.artistName()+L"  ·  "+songCopy.albumName()+L"\n\nMP3    "+
+    case 5: show(songCopy.title+L"\n"+songCopy.artistName()+L"  ·  "+songCopy.albumName()+L"\n\n"+audioLabel(songCopy.path)+L"    "+
         clockText(songCopy.ms)+L"    "+to_wstring(songCopy.size/1024)+L" KiB\n"+songCopy.path);break;
     case 6: relink(id);break;
     case 7: eraseRows();break;
@@ -540,13 +651,28 @@ void App::menu(Id row,bool listOnly) {
     default: if(action>=10&&action-10<keys.size()) addTo(keys[action-10],selection());
     }
 }
+void App::setEffects(int eq,bool normalize) {
+    if(eq<0||eq>=int(std::size(eqNames))) return;
+    auto before=prefs;
+    prefs.eq=eq; prefs.normalize=normalize;
+    if(!save(Store::Settings)) prefs=move(before);
+    setGain(); refresh();
+}
+void App::pickEq() {
+    HMENU m=CreatePopupMenu();
+    if(!m) return;
+    for(int i=0;i<int(std::size(eqNames));++i)
+        AppendMenuW(m,MF_STRING|(i==prefs.eq?MF_CHECKED:0),i+1,eqNames[i]);
+    auto choice=popup(*this,m);
+    if(choice&&choice<=std::size(eqNames)) setEffects(int(choice)-1,prefs.normalize);
+}
 void App::pickDevice() {
     outputs=devices();
     if(outputs.empty()) {note(L"사용할 수 있는 출력 장치가 없습니다."); return;}
     HMENU m=CreatePopupMenu();
     for(size_t i=0;i<outputs.size();i++) AppendMenuW(m,MF_STRING|(prefs.device==outputs[i].id?MF_CHECKED:0),
         i+1,escapeMenu(outputs[i].name).c_str());
-    auto choice=popup(hwnd,m);
+    auto choice=popup(*this,m);
     if(!choice||choice>outputs.size()) return;
     pause(); auto next=lib; next.prefs.device=outputs[choice-1].id;
     if(commit(move(next),Store::Settings)) {

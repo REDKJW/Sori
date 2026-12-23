@@ -1,7 +1,36 @@
 #include "app.h"
 
 namespace sori {
+namespace {
+bool systemDark() {
+    DWORD light=0,size=sizeof(light);
+    auto status=RegGetValueW(HKEY_CURRENT_USER,L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        L"AppsUseLightTheme",RRF_RT_REG_DWORD,nullptr,&light,&size);
+    return status!=ERROR_SUCCESS||!light;
+}
+}
+void App::syncSystemTheme() {
+    if(prefs.baseMode==2&&skin->builtin()) syncSystemTheme(systemDark());
+}
+void App::syncSystemTheme(bool dark) {
+    if(prefs.baseMode!=2||!skin->builtin()||prefs.dark==dark) return;
+    bool showingActive=candidate==skin;
+    prefs.dark=dark; theme();
+    if(showingActive) candidate=skin;
+    refresh();
+}
+void App::setMode(int mode) {
+    if(mode<0||mode>2) return;
+    auto next=prefs; next.baseMode=mode;
+    next.dark=mode==2?systemDark():mode==0;
+    if(store.writable()&&!store.applyTheme(next,L"",{})) {
+        note(L"화면 모드를 저장하지 못했습니다.");return;
+    }
+    prefs=move(next); theme(); focus=-1; refresh();
+}
 void App::restoreTheme() {
+    if(prefs.baseMode<0) prefs.baseMode=int(!prefs.dark);
+    prefs.dark=prefs.baseMode==2?systemDark():prefs.baseMode==0;
     theme();
     try {
         Str active;
@@ -76,11 +105,13 @@ void App::applySelection() {
     bool replace=importing&&std::find(savedThemes.begin(),savedThemes.end(),key)!=savedThemes.end();
     // The preview already identifies a replacement and asks for an explicit click.
     auto next=prefs; next.dark=candidate->dark;
+    if(candidate->builtin()) next.baseMode=int(!next.dark);
+    else if(next.baseMode<0) next.baseMode=int(!prefs.dark);
     if(store.writable()&&!store.applyTheme(next,key,pendingTheme)) {
         themeError=L"테마를 저장하지 못했습니다. 기존 테마를 유지합니다.";refresh();return;
     }
     if(importing&&!replace&&store.writable()) savedThemes.push_back(key);
-    prefs.dark=next.dark;
+    prefs=move(next);
     theme(candidate);pendingTheme={};themeError.clear();focus=-1;hoverSince=0;
     if(importing&&store.writable()) {
         int index=int(std::find(savedThemes.begin(),savedThemes.end(),key)-savedThemes.begin())+2;
@@ -171,7 +202,7 @@ void App::themePage() {
     glyph({x-6,top,36,39},0xe72b,L"뒤로",[this]{back();});
     text(L"테마",{x+42,top,100,38},24,c.text,700);
     button({x+w-164,top,164,39},L"테마 불러오기",[this]{
-        auto files=chooseFiles(hwnd,false,false,true);
+        auto files=pickFiles(false,false,true);
         if(!files.empty()) previewThemeFile(files.front());
     },1,0xe8b7);
     float y=top+(tight?49.f:60.f);

@@ -5,4 +5,8 @@
 *.apk binary
 *.ttf binary
 *.jar binary
+*.tar.gz binary
+*.tar.xz binary
+vendor/xiph/NOTICE.txt -text whitespace=cr-at-eol,-blank-at-eof
+output/windows/NOTICE.txt -text whitespace=cr-at-eol,-blank-at-eof
 *.soritheme binary

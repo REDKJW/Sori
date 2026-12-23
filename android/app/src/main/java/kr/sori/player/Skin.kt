@@ -130,31 +130,41 @@ class Skin(val dark: Boolean) {
         val k = section + key.replaceFirstChar { it.uppercase() }
         return colors[k] ?: this[key]
     }
-    // Approximate the visible centre crop behind the two text regions.
-    fun resolveAuto(section: String, ratio: Float) {
-        for (role in listOf("Text","Sub")) {
-            val k = section + role
-            if (k !in auto) continue
-            val base = this[section]
-            val img = art[section] ?: if (section !in colors) art["background"] else null
-            var light = 0.0
-            for (i in 1..9) {
-                val x = i / 10f
-                val y = if (role == "Text") .35f else .65f
-                var c = base
-                if (img != null) {
-                    val r = img.width.toFloat()/img.height
-                    val px = ((.5f+(x-.5f)*min(1f,ratio/r))*img.width).toInt().coerceIn(0,img.width-1)
-                    val py = ((.5f+(y-.5f)*min(1f,r/ratio))*img.height).toInt().coerceIn(0,img.height-1)
-                    val p = img.getPixel(px,py)
-                    val a = Color.alpha(p)/255f*(opacity[if (section in art) section else "background"] ?: 1f)
-                    fun mix(shift: Int) = (((p shr shift) and 255)*a + ((base shr shift) and 255)*(1-a)).roundToInt()
-                    c = Color.rgb(mix(16),mix(8),mix(0))
-                }
-                light += Color.luminance(c)
-            }
-            colors[k] = if (light/9 > .179) Color.BLACK else Color.WHITE
+    // Match SurfaceArt: solid fill, centre-cropped image, then the next layer.
+    // A missing header fill exposes the top of the full screen background.
+    private fun layer(key:String,base:Int,x:Float,y:Float,ratio:Float):Int {
+        val img=art[key] ?: return base
+        val r=img.width.toFloat()/img.height
+        val px=((.5f+(x-.5f)*min(1f,ratio/r))*img.width).toInt().coerceIn(0,img.width-1)
+        val py=((.5f+(y-.5f)*min(1f,r/ratio))*img.height).toInt().coerceIn(0,img.height-1)
+        val p=img.getPixel(px,py)
+        val a=Color.alpha(p)/255f*(255*(opacity[key] ?: 1f)).toInt()/255f
+        fun mix(shift:Int)=(((p shr shift) and 255)*a+((base shr shift) and 255)*(1-a)).roundToInt()
+        return Color.rgb(mix(16),mix(8),mix(0))
+    }
+    private fun lightSurface(section:String,ratio:Float,y:Float,screenRatio:Float):Boolean {
+        var light=0.0
+        for (i in 1..9) {
+            val x=i/10f
+            val base=colors[section] ?: layer("background",this["background"],x,y*screenRatio/ratio,screenRatio)
+            light+=Color.luminance(layer(section,base,x,y,ratio))
         }
+        return light/9>.179
+    }
+    private fun resolveAuto(section:String,ratio:Float,screenRatio:Float=.48f,top:Float=0f) {
+        for (role in listOf("Text","Sub")) {
+            val k=section+role
+            if (k !in auto) continue
+            val y=top+(1-top)*if (role=="Text") .35f else .65f
+            colors[k]=if (lightSurface(section,ratio,y,screenRatio)) Color.BLACK else Color.WHITE
+        }
+    }
+    fun resolveHeader(width:Int,height:Int,barHeight:Int,inset:Int):Boolean {
+        val ratio=width.coerceAtLeast(1).toFloat()/barHeight.coerceAtLeast(1)
+        val screenRatio=width.coerceAtLeast(1).toFloat()/height.coerceAtLeast(1)
+        val top=(inset.toFloat()/barHeight.coerceAtLeast(1)).coerceIn(0f,1f)
+        resolveAuto("header",ratio,screenRatio,top)
+        return lightSurface("header",ratio,top/2,screenRatio)
     }
 
     companion object {

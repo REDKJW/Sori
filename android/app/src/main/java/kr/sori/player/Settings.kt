@@ -6,7 +6,7 @@ import android.view.*
 import android.widget.*
 
 fun Skin.disabledSettingMask()=ColorDrawable(this["hover"].alpha(.42f))
-fun modeDetail(switchable: Boolean) = if (switchable) "기본 다크 · 라이트 테마 전환" else "이 테마에서는 전환할 수 없습니다"
+fun modeDetail(switchable:Boolean,mode:BaseMode)=if (switchable) mode.title else "이 테마에서는 전환할 수 없습니다"
 
 fun MainActivity.setting(title: String,detail: String="",checked: Boolean?=null,grouped: Boolean=false,
                          thumb: String?=null,enabled: Boolean=true,action: () -> Unit): View {
@@ -94,15 +94,17 @@ fun MainActivity.settingsPage(): View {
             option("테마 관리",skin.name) { go(Page.THEMES) }
             val displayed=skin
             val switchable=displayed.modeTarget(vault.active)!=null
-            option("다크 모드",modeDetail(switchable),displayed.dark,enabled=switchable) {
+            option("화면 모드",modeDetail(switchable,vault.baseMode),enabled=switchable) {
                 if (skin!==displayed) return@option
-                val target=displayed.modeTarget(vault.active) ?: return@option
-                safe {
-                    val next=vault.load(target)
-                    vault.applyTheme(next.name,null)
-                    skin=next
-                    render()
-                }
+                val selected=vault.baseMode
+                menu("기본 테마 화면 모드",BaseMode.entries.map { mode ->
+                    (if (selected==mode) "✓  ${mode.title}" else mode.title) to {
+                        if (skin===displayed && displayed.modeTarget(vault.active)!=null)
+                            saveTheme({ applyTheme(displayed.name,null,mode) }) {
+                                skin=Skin(vault.baseName==DARK);render()
+                            }
+                    }
+                })
             }
             val hidden=prefs.getBoolean("hideNavigation",false)
             option("하단 탐색 바",if(hidden) "기본 숨김 · 아래에서 쓸어 올려 잠시 표시" else "자동 · 시스템 기본 여백 사용") {
@@ -123,9 +125,42 @@ fun MainActivity.settingsPage(): View {
                 val choices=listOf(null)+player.outputs()
                 menu("출력 장치",choices.map { dev -> player.deviceName(dev) to { player.output(dev);render() } })
             }
+            option("알림음 재생 시 동작",player.alertMode.title) {
+                menu("알림음 재생 시 동작",AlertMode.entries.map { mode ->
+                    (if (mode==player.alertMode) "✓  ${mode.title}" else mode.title) to {
+                        player.setAlertMode(mode);render()
+                    }
+                })
+            }
+            section("음향")
+            val normalize=prefs.getBoolean("normalize",false)
+            option("음량 평준화","음량 정보가 있는 곡에만 적용됩니다",normalize) {
+                player.setNormalization(!normalize);render()
+            }
+            option("이퀄라이저",player.preset.title+if(player.eqUnavailable) " · 현재 출력에서 사용 불가" else "") {
+                menu("이퀄라이저",Preset.entries.map { preset ->
+                    (if (preset==player.preset) "✓  ${preset.title}" else preset.title) to {
+                        player.setPreset(preset);render()
+                    }
+                })
+            }
             section("가사")
             toggle("paragraph","현재 문단만 보기","시각이 있는 가사에 적용")
-            body.put(label("Sori  1.3.1   ·   Android",13,skin["faint"],500,true),gap=26)
+            val pending=vault.recoverable
+            if (pending.isNotEmpty() && !vault.temporary) {
+                section("보관함")
+                option("미등록 사본 ${pending.size}개","앱에 저장됐지만 보관함에 연결되지 않은 파일") {
+                    menu("미등록 사본",listOf(
+                        "읽을 수 있는 음원 복구" to { handleCopies(pending,false) },
+                        "미등록 사본 삭제" to {
+                            prompt("미등록 사본 삭제","Sori 안의 미등록 사본 ${pending.size}개를 삭제합니다. 복구하지 않은 음원과 가사 사본도 포함됩니다. 외부 원본은 유지됩니다.","삭제") {
+                                handleCopies(pending,true)
+                            }
+                        }
+                    ))
+                }
+            }
+            body.put(label("Sori  1.4.1   ·   Android",13,skin["faint"],500,true),gap=26)
             body.space(16)
         }
         Page.BEHAVIOR -> {
@@ -179,10 +214,11 @@ fun MainActivity.settingsPage(): View {
             body.put(button("＋  테마 불러오기",true) { pick(THEME) },gap=10)
             val names=vault.names
             val recommended=listOf("테마 - 컨템포러리","테마 - 하이엔드","테마 - 모던 블랙")
-            val sorted=(listOf(DARK,LIGHT)+recommended+names).distinct().filter { it in names }
+            val sorted=(recommended+names).distinct().filter { it in names && it!=DARK && it!=LIGHT }
             section("기본")
+            option("기본 테마",vault.baseMode.title,theme=vault.baseName) { prepareTheme(vault.baseName) }
+            section("테마")
             for (name in sorted) {
-                if (name==sorted.getOrNull(2)) section("테마")
                 val desc=when {
                     name in vault.custom -> "가져온 테마"
                     else -> ""
@@ -200,14 +236,16 @@ fun MainActivity.prepareTheme(name: String, uri: android.net.Uri? = null) {
     if (waiting) return
     waiting=true
     val from=state
+    val store=vault
     jobs.execute {
         val result=runCatching {
-            val raw=uri?.let { player.docs.bytes(it,setOf("soritheme"),12*MIB) }
-            val parsed=if (raw==null) vault.load(name) else Skin.parse(raw)
-            val save=if (raw!=null && !raw.contentEquals(vault.themeData(parsed.name))) raw else null
+            val raw=uri?.let { store.docs.bytes(it,setOf("soritheme"),12*MIB) }
+            val parsed=if (raw==null) store.load(name) else Skin.parse(raw)
+            val save=if (raw!=null && !raw.contentEquals(store.themeData(parsed.name))) raw else null
             parsed to save
         }
         ui {
+            if (!ready || store!==vault) return@ui
             waiting=false
             if (state!==from) return@ui
             result.onSuccess { (theme,data) ->
@@ -264,19 +302,77 @@ private fun MainActivity.themePreview(): View {
     val actions=row()
     actions.put(button("취소") { back() },0,WRAP,1f)
     actions.put(button(if(replace)"교체 적용" else "테마 적용",true) {
-        safe {
-            vault.applyTheme(theme.name,imported)
-            skin=theme;preview=null;imported=null;render(false)
-            player.toast("${theme.name} 적용됨")
+        val data=imported
+        saveTheme({ applyTheme(theme.name,data) }) {
+            skin=if (theme.name==DARK || theme.name==LIGHT) Skin(vault.baseName==DARK) else theme
+            if (preview===theme) { preview=null;imported=null }
+            render()
+            player.toast("${skin.name} 적용됨")
         }
     },0,WRAP,1.45f,12)
     outside.put(actions,gap=14)
     if (theme.name in vault.custom && theme.name!=vault.active && imported==null)
         outside.put(button("가져온 테마 제거") {
             prompt("테마 제거","가져온 사본만 제거합니다.","제거") {
-                safe { vault.deleteTheme(theme.name);back() }
+                saveTheme({ deleteTheme(theme.name) }) { if (preview===theme) back() else render() }
             }
         },gap=12)
     outside.space(10)
     return ScrollView(this).apply { addView(outside) }
+}
+
+private fun MainActivity.saveTheme(operation:Vault.()->Unit,done:()->Unit) {
+    if (waiting) return
+    waiting=true
+    val store=vault
+    Storage.io.execute {
+        val saved=runCatching { store.operation() }
+        ui {
+            if (!ready || store!==vault) return@ui
+            waiting=false
+            saved.onSuccess { done() }.onFailure { player.toast("테마를 저장하지 못했습니다.") }
+        }
+    }
+}
+
+private fun MainActivity.handleCopies(pending:Set<String>,delete:Boolean) {
+    val docs=player.docs
+    if (waiting) return
+    val service=player
+    var count=0
+    if (delete) {
+        editLibrary({ data,_ ->
+            for (file in docs.unlisted(data)) if (file.name in pending && file.delete()) count++
+            data
+        },rescan=true) {
+            render()
+            player.toast("사본 ${count}개 삭제")
+        }
+        return
+    }
+    waiting=true
+    vault.prepareAudio({ songs,_ ->
+        val index=AudioIndex(songs.values,docs::digest)
+        val candidates=pending.mapNotNull { name ->
+            if (name.substringAfterLast('.') !in audioExtensions) return@mapNotNull null
+            runCatching { docs.recover(name) }.getOrNull()?.also { index.duplicate(it.size,it.digest) }
+        }
+        val commit:LibraryEdit={ data,_ ->
+            val unlisted=docs.unlisted(data).associateBy { it.name }
+            val current=index.merge(data.songs,emptyList())
+            val known=current.values.mapTo(hashSetOf()) { it.digest }
+            val restored=candidates.filter { song ->
+                unlisted[song.uri.removePrefix("sori-copy:")]?.length()==song.size && known.add(song.digest)
+            }
+            count=restored.size
+            if (restored.isEmpty()) data else data.copy(songs=index.merge(data.songs,restored))
+        }
+        commit
+    },rescan=true) { result ->
+        if (isDestroyed || isFinishing || !ready || player!==service) return@prepareAudio
+        waiting=false
+        render()
+        player.toast(if (result.isSuccess) "${count}곡 복구 · 중복 및 읽을 수 없는 파일은 유지합니다."
+            else "복구하지 못했습니다. 기존 파일을 유지합니다.")
+    }
 }

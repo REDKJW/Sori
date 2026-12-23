@@ -13,6 +13,7 @@ using namespace std::chrono_literals;
 namespace sori {
 struct StoreTest { static void full(Store& s){s.limitPagesForTest();} };
 struct PlayerTest {
+    static void emit(Player& p,Event::Kind kind){p.post({kind,p.epoch.load(),{}});}
     static unsigned request(const Player& p){return p.epoch.load();}
     static void inject(Player& p,unsigned old){
         p.post({Event::Started,old,{}});
@@ -180,7 +181,7 @@ Str sample(const Str& name) {
 }
 constexpr wchar_t contemporaryName[]=L"테마 - 컨템포러리";
 constexpr wchar_t modernName[]=L"테마 - 모던 블랙";
-void themeTests() {
+void themeTests(bool core) {
     const auto darkPath=root+L"fixture-dark.soritheme",lightPath=root+L"fixture-light.soritheme";
     auto dark=readThemeFile(darkPath),light=readThemeFile(lightPath);
     auto d=parseTheme(dark),l=parseTheme(light);
@@ -205,6 +206,7 @@ void themeTests() {
     REQUIRE(rejects([]{readThemeFile(L"\\\\server\\share\\fake.soritheme");}));
     REQUIRE(rejects([]{readThemeFile(root+L"art.png");}));
     pass("T17 invalid formats, unsafe paths, malformed pictures and oversize files rejected");
+    if(core) return;
     const auto db=root+L"theme.db";
     {
         Store s; Library old;
@@ -423,6 +425,8 @@ void barTests() {
     REQUIRE(head.at(right).sub==0xaabbcc&&head.at(left).accent==0xf1f2f3);
     REQUIRE(head.palette.primary==0xddee00&&head.palette.rule==0x303030);
     REQUIRE(foot.at(below).text==0&&foot.at(below).sub==0x242424&&foot.at({76,84,15,12}).text==0xffffff);
+    s.headerOpacity=.18f;
+    REQUIRE(head.at(left).text==0&&head.at(right).text==0xffffff);
     s.headerOpacity=1;
     REQUIRE(head.at(left).text==0xffffff);
     layer->pixels={64,64,64,64};
@@ -822,7 +826,7 @@ void tempoTests() {
             return result;
         }
     };
-    constexpr int expected[]{50,75,100,150,200,250,300};
+    constexpr int expected[]{50,75,100,125,150,200,250,300};
     static_assert(std::size(expected)==rateCount);
     for(int i=0;i<rateCount;++i) {
         const int pct=playbackRates[i].percent;
@@ -895,6 +899,11 @@ void speedTests() {
     }
     click(control(L"0.75×"));
     REQUIRE(a.rateIndex==1&&a.rateChoice==-1&&a.state==App::Paused&&a.q.pos==13000);
+    for(int from=0;from<rateCount;++from) for(int to=0;to<rateCount;++to) {
+        a.setRate(from);a.setRate(to);
+        REQUIRE(a.rateIndex==to&&a.state==App::Paused&&a.q.pos==13000);
+    }
+    a.setRate(1);
     a.prefs.playback.showJumps=true;
     a.theme(parseTheme(readThemeFile(sample(highEndName))));
     capture(a,root+L"speed-tight.png",1,780,405);
@@ -902,13 +911,13 @@ void speedTests() {
     click(control(L"재생 속도  0.75×"));
     capture(a,root+L"speed-tight-menu.png",1.5f,1170,608);
     a.key(VK_END,false,false);a.key(VK_RETURN,false,false);
-    REQUIRE(a.rateIndex==6&&a.q.pos==13000);
+    REQUIRE(a.rateIndex==7&&a.q.pos==13000);
     capture(a,root+L"speed-three.png",1.5f);
     click(a.rateButton);a.key(VK_HOME,false,false);a.key(VK_ESCAPE,false,false);
-    REQUIRE(a.rateIndex==6&&a.rateChoice==-1);
+    REQUIRE(a.rateIndex==7&&a.rateChoice==-1);
     click(a.rateButton);capture(a,root+L"speed-themed.png",1);
     click({1,1,10,10});REQUIRE(a.rateChoice==-1&&a.state==App::Paused);
-    pass("T57 seven speeds, button replacement, compact layout, keyboard, dismiss and paused selection");
+    pass("T57 eight speeds, button replacement, compact layout, keyboard, dismiss and paused selection");
 
     a.toggle();
     for(int index=0;index<rateCount;++index) {
@@ -926,17 +935,17 @@ void speedTests() {
         REQUIRE(a.player.gain==0&&std::abs(factor-playbackRates[index].percent/100.)<.24);
     }
     a.pause();a.seek(23000);a.markSegment();a.pause();a.seek(23200);a.markSegment();
-    for(int index:{0,6}) {
+    for(int index:{0,3,7}) {
         a.setRate(index);
         int wraps=0;Id last=23000;
         waitFor([&]{pump();REQUIRE(a.sounding()&&a.segment.contains(a.q.pos));
             if(a.q.pos<last) ++wraps;
             last=a.q.pos;return wraps>=2;});
     }
-    a.advance();REQUIRE(a.q.current()==2&&a.rateIndex==6&&!a.segment.active());
+    a.advance();REQUIRE(a.q.current()==2&&a.rateIndex==7&&!a.segment.active());
     waitFor([&]{pump();return a.state==App::Stopped;},3500);
     REQUIRE(a.q.pos==0);
-    pass("T58 muted WASAPI at seven rates, live switch, A-B at 0.5x/3x, rate across next track and natural end");
+    pass("T58 muted WASAPI at eight rates, live switch, A-B at 0.5x/1.25x/3x, rate across next track and natural end");
 }
 void loopTests() {
     App a;a.init();a.W=1280;a.H=720;a.worker.start(nullptr);
@@ -1030,6 +1039,15 @@ void loopTests() {
     a.pause();a.key(VK_ESCAPE,false,false);
     REQUIRE(a.segment.a<0&&a.state==App::Paused&&a.q.current()==2);
     pass("T36 mark B before first UI tick, 150% theme and Escape while paused");
+
+    // Pretend that the 5s VBR fixture reports a longer duration. Resume after
+    // the real end but inside the nominal A-B interval, then observe two wraps.
+    a.lib.songs.at(2).ms=5800;
+    a.segment={4770,5600};a.q.pos=5150;a.toggle();
+    waitFor([&]{pump();return a.state==App::Playing;});
+    REQUIRE(a.q.pos>=4770&&a.q.pos<5100);
+    wraps(2);a.stop();
+    pass("T66 A-B resume inside the metadata-only tail recovers at A and wraps");
 }
 void uiTests() {
     App a; a.init(); a.W=1280; a.H=720;
@@ -1700,17 +1718,20 @@ void settingsScrollTests() {
     a.key(VK_TAB,false,false);REQUIRE(a.focus==find(L"장치 선택")&&a.v.scroll>0);
     a.key(VK_TAB,false,false);render(L"tab");
     REQUIRE(a.focus==find(L"다시 저장")&&box(L"다시 저장").h==36);
-    a.key(VK_TAB,true,false);a.key(VK_TAB,true,false);a.key(VK_TAB,true,false);
+    for(int step=0;step<12&&a.focus!=find(L"동작 설정");++step) a.key(VK_TAB,true,false);
     render(L"reverse");REQUIRE(a.focus==find(L"동작 설정")&&box(L"동작 설정").h==36);
     a.key(VK_END,false,false);
     capture(a,root+L"scroll-wide.png",1);
-    REQUIRE(!a.limit&&!a.v.scroll&&box(L"다시 저장").h==36);
+    REQUIRE(a.limit>0&&a.v.scroll==a.limit&&box(L"다시 저장").h==36);
     capture(a,root+L"scroll-150.png",1.5f);
     REQUIRE(a.limit>0);
     a.key(VK_END,false,false);capture(a,root+L"scroll-end-150.png",1.5f);
     REQUIRE(a.v.scroll==a.limit&&box(L"다시 저장").h==36);
     pass("T54 scrollable settings and playback, clipped clicks, fixed header and player pixels, drag, Tab, return and resize");
 }
+#include "review_checks.h"
+#include "feature_checks.h"
+#include "repair_checks.h"
 int wmain(int argc,wchar_t** argv) {
     if(argc<2) return 2;
     root=Str(argv[1])+L"\\";
@@ -1718,11 +1739,19 @@ int wmain(int argc,wchar_t** argv) {
     if(FAILED(MFStartup(MF_VERSION)))return 3;
     int result=0;
     try {
-        if(argc>2) checkpoint();
-        tempoTests();speedTests();
-        windowTests();
-        database();queueTests();fileTests();themeTests();afterglowTests();barTests();playbackTests();clickTests();loopTests();fontTests();uiTests();
-        iconRenderTests();shellIconUpgradeTests();typographyTests();settingsScrollTests();
+        const Str mode=argc>2?argv[2]:L"all";
+        if(mode==L"checkpoint") checkpoint();
+        bool core=mode==L"core";
+        REQUIRE(core||mode==L"all");
+        repairPcmTests();repairMediaTests();repairQueueTests();repairStoreTests();
+        mediaFormatTests();effectTests();lyricTagTests();
+        tempoTests();database();queueTests();fileTests();themeTests(core);shellIconUpgradeTests();
+        reviewStorageTests();reviewMediaTests();reviewInputTests();
+        if(!core) {
+            repairPlaybackTests();featureUiTests();formatPlaybackTests();speedTests();windowTests();reviewWindowTests();
+            afterglowTests();barTests();playbackTests();clickTests();loopTests();fontTests();uiTests();
+            iconRenderTests();typographyTests();settingsScrollTests();
+        }
     } catch(Error& e) {
         char msg[1024]{};
         WideCharToMultiByte(CP_UTF8,0,e.why.c_str(),-1,msg,1024,nullptr,nullptr);

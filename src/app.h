@@ -16,6 +16,7 @@ struct Worker {
     std::mutex mutex;
     std::condition_variable wake;
     std::deque<Fn> tasks, results;
+    std::deque<std::pair<Id,Fn>> artwork;
     std::atomic<bool> quit=false;
     HWND hwnd=nullptr;
     std::thread thread;
@@ -25,9 +26,12 @@ struct Worker {
             CoInitializeEx(nullptr,COINIT_MULTITHREADED);
             while(true) {
                 std::unique_lock lock(mutex);
-                wake.wait(lock,[&]{return quit||!tasks.empty();});
+                wake.wait(lock,[&]{return quit||!tasks.empty()||!artwork.empty();});
                 if(quit) break;
-                auto task=move(tasks.front()); tasks.pop_front(); lock.unlock();
+                Fn task;
+                if(!tasks.empty()) {task=move(tasks.front());tasks.pop_front();}
+                else {task=move(artwork.front().second);artwork.pop_front();}
+                lock.unlock();
                 task();
             }
             CoUninitialize();
@@ -37,6 +41,19 @@ struct Worker {
         std::lock_guard lock(mutex);
         if(soon) tasks.push_front(move(f)); else tasks.push_back(move(f));
         wake.notify_one();
+    }
+    void submitArt(Id id,Fn f,bool current) {
+        std::lock_guard lock(mutex);
+        if(current) artwork.emplace_front(id,move(f)); else artwork.emplace_back(id,move(f));
+        wake.notify_one();
+    }
+    void pruneArt(const Ids& visible,Ids& pending) {
+        std::lock_guard lock(mutex);
+        std::erase_if(artwork,[&](const auto& job) {
+            if(visible.contains(job.first)) return false;
+            pending.erase(job.first);
+            return true;
+        });
     }
     void done(Fn f) {
         std::lock_guard lock(mutex);
@@ -77,7 +94,16 @@ struct Hit {
     Id row=0;
     int drag=0;
     bool tooltip=true;
+    Id target=0;
     int settingRow=-1; // Retain tab order even when the row is outside the viewport.
+};
+struct RowDrag {
+    float x=0,y=0;
+    Id row=0,list=0,playing=0;
+    bool active=false;
+    int slot=-1;
+    Ids selected;
+    Rows original;
 };
 struct BackgroundPress {
     float x,y;
@@ -103,10 +129,14 @@ struct App : Canvas {
     Ids failed,missing;
     Str problem;
     std::map<Id,Art> covers;
-    Ids fetching;
+    Ids fetching,visibleArt;
+    std::map<Id,ULONGLONG> retryArt;
+    std::map<Id,ULONGLONG> lastArtUse;
+    ULONGLONG artClock=0;
     std::map<Id,unsigned> revisions;
     Words words;
     Str lyricError;
+    Id hiddenLyrics=0;
     unsigned lyricToken=0;
     bool follow=true;
     float lyricScroll=0,lyricMax=0,lastWidth=0;
@@ -118,6 +148,13 @@ struct App : Canvas {
     vector<Id> lists;
     float scale=1,W=0,H=0,pad=0,barY=0,listY=0,rowH=0,limit=0,mouseX=-1,mouseY=-1;
     int focus=-1,drag=0,pressed=-1;
+    Hit pressedHit;
+    std::optional<RowDrag> rowDrag;
+    void updateRowDrag(bool scroll=false);
+    void dropRows(RowDrag moveRows);
+    void cancelRowDrag();
+    Page pressedPage=Page::Music;
+    Id pressedSong=0;
     float scrollGrab=0;
     Id seekDraft=0;
     Box dragBox,editBox;
@@ -131,8 +168,18 @@ struct App : Canvas {
     Str notice,details;
     ULONGLONG noticeEnd=0,lastSave=0,hoverSince=0;
     int inFlight=0, volumeBefore=0;
-    bool sessionDirty=false;
-    bool modal=false,closing=false;
+    bool sessionDirty=false,closePending=false;
+    bool modal=false,closing=false,closeDeferred=false,readyDeferred=false;
+    int dialogDepth=0;
+    Str fatalError;
+    struct NativeDialog {
+        App& owner;
+        explicit NativeDialog(App& a):owner(a) { ++owner.dialogDepth; }
+        ~NativeDialog();
+        NativeDialog(const NativeDialog&)=delete;
+    };
+    vector<Str> pickFiles(bool lyrics=false,bool multiple=true,bool theme=false);
+    int message(const Str& content,const Str& title,UINT flags);
     ULONGLONG displayChangeDue=0;
     bool restoringWindow=false,interactiveMove=false;
     Str prompt;
@@ -150,10 +197,18 @@ struct App : Canvas {
     Worker worker;
 
     ~App();
+    Str databasePath;
     void open(HWND window);
+    void loadLibraryState();
+    void retryLibrary();
     void updateEditFont();
     void theme(Style style={});
     void restoreTheme();
+    void setMode(int mode);
+    void syncSystemTheme(bool dark);
+    void syncSystemTheme();
+    void pickEq();
+    void setEffects(int eq,bool normalize);
     void chooseTheme(int index);
     void previewThemeFile(const Str& path);
     void requestTheme(const Str& path,const Str& stored);
@@ -167,7 +222,9 @@ struct App : Canvas {
     void note(Str message,Str detail={},int ms=4800);
     void show(const Str& message,UINT flags=MB_ICONINFORMATION);
     bool confirm(const Str& message,const Str& title);
+    void processPlayback();
     void tick();
+    bool commitQueue(Queue next);
     void loadArt(Id id);
     void loadLyrics();
     void attachLyrics();
@@ -175,7 +232,9 @@ struct App : Canvas {
     void relink(Id id);
     bool save(int parts,bool silent=false);
     bool commit(Library&& next,int parts);
-    void setGain(){player.gain=prefs.muted?0:prefs.volume;}
+    bool commitTrackPrefs(Track next);
+    bool commitPlaylist(Playlist next,bool remove=false);
+    void setGain(){player.effects=prefs.eq|(prefs.normalize?8:0);player.gain=prefs.muted?0:prefs.volume;}
     bool sounding() const {return state==Preparing||state==Playing;}
     Track* song(){return q.current()?&lib.songs.at(q.current()):nullptr;}
     void prepare(bool automatic=false);

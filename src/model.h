@@ -54,10 +54,19 @@ struct Track {
         return word.empty() || lower(title+L" "+artist+L" "+album).find(word)!=Str::npos;
     }
 };
+enum class Format { Mp3,Flac,Wav,M4a,Aac,Ogg,Opus,Unknown };
+Format audioType(const Str& path);
+Str audioLabel(const Str& path);
 enum class FileKind { Audio, Lyrics, Theme };
 struct File {
     HANDLE h=INVALID_HANDLE_VALUE;
     Str key;
+    Format format=Format::Unknown;
+    bool opus=false;
+    Id audioStart=0;
+    std::mutex streamGuard;
+    int frameSamples=0,frameRate=0;
+    void validateAudio();
     Id size=0, stamp=0;
     File(const Str& path,FileKind kind=FileKind::Audio);
     ~File() { if(h!=INVALID_HANDLE_VALUE) CloseHandle(h); }
@@ -75,6 +84,7 @@ struct Words {
         return it==times.begin()?-1:*std::prev(it);
     }
 };
+Words embeddedWords(const Track&);
 Words parseLyrics(const Str& path, int cp);
 Track inspect(const Str& path);
 Art cover(const Track& t, UINT size);
@@ -83,6 +93,7 @@ Id probe(const std::shared_ptr<File>& file);
 struct Row {
     Id id=0, song=0, rank=0;
     bool reserved=false;
+    bool operator==(const Row&) const=default;
 };
 using Rows=vector<Row>;
 using Ids=std::set<Id>;
@@ -116,6 +127,26 @@ struct Queue {
         while(k<int(rows.size())&&rows[k].reserved) ++k;
         return k;
     }
+    // Booking labels and the insertion point must describe the same contiguous block.
+    void normalizeBookings() {
+        if(!current()) {
+            for(auto& r:rows) r.reserved=false;
+            return;
+        }
+        for(int i=0;i<=at;++i) rows[i].reserved=false;
+        auto first=rows.begin()+at+1;
+        auto booked=[](const Row& r){return r.reserved;};
+        if(!std::is_partitioned(first,rows.end(),booked)) std::stable_partition(first,rows.end(),booked);
+    }
+    void finishMove(Id playing) {
+        at=indexOf(rows,playing);
+        normalizeBookings();
+        // While shuffled, an edit belongs to this play order only.
+        if(!shuffled) {
+            Id rank=0;
+            for(auto& r:rows) r.rank=++rank;
+        }
+    }
     void order() {
         auto start=rows.begin()+afterBookings();
         if(shuffled) {
@@ -136,8 +167,10 @@ struct Queue {
         if(at<0&&!rows.empty()) { at=0; rows[0].reserved=false; }
     }
     void select(int i) {
+        bool backward=i<at;
         at=i; pos=0;
-        for(int j=0;j<=at;++j) rows[j].reserved=false;
+        if(backward) normalizeBookings();
+        else for(int j=0;j<=at;++j) rows[j].reserved=false;
     }
     bool next(bool natural) {
         pos=0;
@@ -159,12 +192,12 @@ struct Queue {
     }
     // Keep the current row by identity unless it was explicitly removed.
     bool erase(const Ids& removed) {
-        if(!current()) return false;
-        const bool changed=removed.contains(rows[at].id);
+        const bool active=current()!=0;
+        const bool changed=active&&removed.contains(rows[at].id);
         int n=0;
         for(int i=0;i<at;i++) if(!removed.contains(rows[i].id)) ++n;
         std::erase_if(rows,[&](const Row& r){return removed.contains(r.id);});
-        at=n<int(rows.size())?n:-1;
+        at=active&&n<int(rows.size())?n:-1;
         if(changed) { pos=0; if(at>=0) rows[at].reserved=false; }
         return changed;
     }
@@ -173,9 +206,11 @@ struct WindowFrame {
     LONG x,y,width=0,height=0;
     Str layout;
 };
+inline constexpr const wchar_t* eqNames[]{L"꺼짐",L"저음 강조",L"보컬 강조",L"음성 선명하게",L"고음 강조",L"부드럽게"};
 struct Prefs {
     bool dark=true, muted=false, resume=false, paragraph=false;
-    int volume=65;
+    int volume=65, baseMode=-1, eq=0;
+    bool normalize=false;
     Str device;
     PlaybackOptions playback;
     std::optional<WindowFrame> windowPosition;
@@ -218,7 +253,7 @@ struct Segment {
 };
 struct PlaybackRate { int percent; const wchar_t* label; };
 inline constexpr PlaybackRate playbackRates[]{
-    {50,L"0.5×"},{75,L"0.75×"},{100,L"1×"},{150,L"1.5×"},{200,L"2×"},{250,L"2.5×"},{300,L"3×"}
+    {50,L"0.5×"},{75,L"0.75×"},{100,L"1×"},{125,L"1.25×"},{150,L"1.5×"},{200,L"2×"},{250,L"2.5×"},{300,L"3×"}
 };
 inline constexpr int rateCount=int(std::size(playbackRates));
 inline constexpr int normalRate=2;
@@ -236,7 +271,7 @@ class Player {
     void render(const Request&);
     void post(Event e);
 public:
-    std::atomic<int> gain=65;
+    std::atomic<int> gain=65,effects=0;
     std::atomic<Id> position=0;
     Player();
     ~Player();
@@ -252,9 +287,14 @@ public:
     ~Store();
     bool open(const Str& path,Library&);
     bool writable() const;
+    bool busy() const;
+    bool upsertSongs(const std::map<Id,Track>& changes,Id reset=0);
+    bool removeSongs(const Ids& ids,const Library& after);
     bool updateShellIcon(const Str& fingerprint);
     enum Part { Catalog=1, Settings=2, Session=4, Position=8, All=7 };
     bool save(const Library&,int parts);
+    bool saveTrackPrefs(const Track&);
+    bool savePlaylist(const Playlist&,bool remove);
     std::optional<WindowFrame> windowFor(const Str& layout);
     vector<Str> themeNames(Str& active);
     Bytes themeData(const Str& name);
@@ -263,6 +303,7 @@ public:
     friend struct StoreTest;
 private:
     void limitPagesForTest();
+    bool locked=false;
 };
 Str dataPath();
 }

@@ -84,5 +84,5 @@ struct Skin {
 using Style=std::shared_ptr<const Skin>;
 Style builtin(bool dark);
 Bytes readThemeFile(const Str& path);
-Style parseTheme(const Bytes& data);
+Style parseTheme(const Bytes& data,Bytes* originalBackground=nullptr);
 }

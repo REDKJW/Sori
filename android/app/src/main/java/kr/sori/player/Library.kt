@@ -134,9 +134,27 @@ private fun MainActivity.select(id: String) {
     if (!state.selection.add(id)) state.selection.remove(id)
     render()
 }
-fun MainActivity.favorite(song: Song) = safe {
-    vault.replace(song.copy(favorite=!song.favorite))
-    if (page==Page.NOW || state.filter==1) render() else (list?.adapter as? Rows)?.notifyDataSetChanged()
+fun MainActivity.editLibrary(change:(LibraryData,Documents.Links)->LibraryData,rescan:Boolean=false,
+                             onFailure:((Throwable)->Unit)?=null, after:()->Unit={ render() }) {
+    val source=state
+    val service=player
+    vault.edit(change,rescan) { result ->
+        if (isDestroyed || isFinishing || !ready || service!==player) return@edit
+        result.onSuccess {
+            if (state===source) after() else render()
+        }.onFailure {
+            if (onFailure!=null && state===source) onFailure(it)
+            else player.toast("보관함을 저장하지 못했습니다. 기존 파일을 유지합니다.")
+        }
+    }
+}
+fun MainActivity.favorite(song: Song) {
+    editLibrary({ data,_ ->
+        val current=data.songs.getValue(song.id)
+        data.replace(current.copy(favorite=!current.favorite))
+    }) {
+        if (page==Page.NOW || state.filter==1) render() else (list?.adapter as? Rows)?.notifyDataSetChanged()
+    }
 }
 private fun MainActivity.playRow(item: Entry) {
     val index = visible.indexOfFirst { it.id == item.id }
@@ -159,7 +177,7 @@ private fun MainActivity.sortRows() {
 }
 fun MainActivity.tracks(): View {
     if (vault.songs.isEmpty() && page==Page.LIBRARY && !state.search)
-        return empty("첫 곡을 추가하세요","휴대전화에 저장한 MP3를 골라\n나만의 보관함을 만들어 보세요.","＋  MP3 파일 추가") { pick(ADD) }
+        return empty("첫 곡을 추가하세요","MP3 · FLAC · M4A · AAC\nWAV · Ogg Vorbis · Opus","＋  음원 파일 추가") { pick(ADD) }
     if (page==Page.QUEUE && q.rows.isEmpty())
         return empty("대기열이 비어 있습니다","곡을 재생하거나 ‘다음에 재생’으로 예약하세요.","보관함 열기") { go(Page.LIBRARY) }
     visible=filterRows()
@@ -254,8 +272,10 @@ fun MainActivity.tracks(): View {
 private fun MainActivity.nameList(old: Playlist?,items: List<Entry> = emptyList()) {
     prompt(if (old==null) "새 플레이리스트" else "이름 변경","","저장",old?.name ?: "") { name ->
         if (name.isBlank() || name.length>100) player.toast("이름은 1~100자로 입력하세요.")
-        else safe {
-            vault.replace(old?.copy(name=name) ?: Playlist(name,items.map { Entry(it.song) }))
+        else editLibrary({ data,_ ->
+            if (old==null) data.copy(lists=data.lists+Playlist(name,items.map { Entry(it.song) }))
+            else data.changeList(old.id) { it.copy(name=name) }
+        }) {
             state.selection.clear()
             render()
             player.toast("$name 저장됨")
@@ -265,8 +285,7 @@ private fun MainActivity.nameList(old: Playlist?,items: List<Entry> = emptyList(
 private fun MainActivity.editList(item: Playlist) {
     menu(item.name,listOf("이름 변경" to { nameList(item) },"목록 삭제" to {
         prompt("목록 삭제","‘${item.name}’ 목록만 삭제합니다. 보관함의 곡과 원본 파일은 남습니다.","삭제") {
-            safe {
-                vault.update(newLists=vault.lists-item)
+            editLibrary({ data,_ -> data.copy(lists=data.lists.filterNot { it.id==item.id }) }) {
                 if (page==Page.PLAYLIST) back() else render()
             }
         }
@@ -292,43 +311,51 @@ fun MainActivity.insertRow(id: String,gap: Int) {
     if (!canInsert() || state.selection.singleOrNull()!=id || filterRows()!=visible) return
     val moved=visible.insertAtGap(id,gap)
     if (moved===visible) return
-    safe {
-        when (page) {
-            Page.QUEUE -> {
-                q.reorder(q.rows.replaceVisible(visible,moved))
-                saveRowOrder()
-            }
-            Page.PLAYLIST -> {
-                val pl=vault.lists.first { it.id==state.key }
-                vault.replace(pl.copy(rows=pl.rows.replaceVisible(visible,moved)))
-            }
-            Page.ALBUM -> {
-                val order=filterRows("").replaceVisible(visible,moved)
-                val ranks=order.mapIndexed { i,r -> r.song to i }.toMap()
-                vault.update(vault.songs.mapValues { (key,song) ->
-                    ranks[key]?.let { song.copy(albumRank=it) } ?: song
-                })
-            }
-            Page.LIBRARY -> {
-                val all=vault.songs.keys.map { Entry(it,it) }
-                val order=all.replaceVisible(visible,moved)
-                vault.update(order.associate { it.song to vault.songs.getValue(it.song) })
-            }
-            else -> return@safe
-        }
+    val original=visible
+    val scene=state
+    val sourceKey=scene.key
+    val album=if (page==Page.ALBUM) filterRows("") else emptyList()
+    fun refresh() {
         remember()
         visible=filterRows()
         (list?.adapter as? Rows)?.notifyDataSetChanged()
         list?.setSelectionFromTop(state.index,state.offset)
     }
+    if (page==Page.QUEUE) {
+        q.reorder(q.rows.replaceVisible(original,moved))
+        saveRowOrder()
+        refresh()
+        return
+    }
+    editLibrary({ data,_ ->
+        when (scene.page) {
+            Page.PLAYLIST -> data.changeList(sourceKey) { it.copy(rows=it.rows.replaceVisible(original,moved)) }
+            Page.ALBUM -> {
+                val order=album.replaceVisible(original,moved)
+                val ranks=order.mapIndexed { i,r -> r.song to i }.toMap()
+                data.copy(songs=data.songs.mapValues { (key,song) ->
+                    ranks[key]?.let { song.copy(albumRank=it) } ?: song
+                })
+            }
+            Page.LIBRARY -> {
+                val all=data.songs.keys.map { Entry(it,it) }
+                val order=all.replaceVisible(original,moved)
+                data.copy(songs=order.associate { it.song to data.songs.getValue(it.song) })
+            }
+            else -> error("Unexpected list")
+        }
+    },after=::refresh)
 }
 fun MainActivity.moveRows(direction: Int, ids: Set<String> = state.selection) {
     if (ids.isEmpty()) return
     if (state.sort!=0 || state.query.isNotBlank()) { player.toast("검색을 끝내고 원래 순서로 돌아가세요."); return }
     safe {
         if (page==Page.QUEUE) { q.shift(ids,direction); player.save() }
-        else if (page==Page.PLAYLIST) vault.lists.find { it.id==state.key }?.let {
-            vault.replace(it.copy(rows=it.rows.shift(ids,direction)))
+        else if (page==Page.PLAYLIST) {
+            val key=state.key
+            val stableIds=ids.toSet()
+            editLibrary({ data,_ -> data.changeList(key) { it.copy(rows=it.rows.shift(stableIds,direction)) } })
+            return@safe
         }
         render()
     }
@@ -345,19 +372,16 @@ private fun MainActivity.removeSongs(items: List<Entry>) {
     val copies=page!=Page.PLAYLIST && page!=Page.QUEUE && songs.any { vault.songs[it]?.uri?.startsWith("sori-copy:")==true }
     val detail=if (copies) " Sori에 저장된 공유 사본도 삭제됩니다." else ""
     prompt("곡 제거","$warning$detail 원본 파일은 그대로 남습니다.","제거") {
-        safe {
-            when(page) {
-                Page.QUEUE -> player.remove(ids)
-                Page.PLAYLIST -> vault.lists.find { it.id==state.key }?.let { l ->
-                    vault.replace(l.copy(rows=l.rows.filterNot { it.id in ids }))
-                }
-                else -> {
-                    val obsolete=songs.flatMap { id -> vault.songs[id]?.let { listOf(it.uri,it.lyrics) }.orEmpty() }
-                    vault.update(vault.songs-songs,vault.lists.map { l -> l.copy(rows=l.rows.filterNot { it.song in songs }) })
-                    player.remove(q.rows.filter { it.song in songs }.map { it.id }.toSet())
-                    player.docs.releaseUnused(obsolete,vault.songs.values)
-                }
-            }
+        val key=state.key
+        val playlist=page==Page.PLAYLIST
+        if (page==Page.QUEUE) {
+            player.remove(ids)
+            state.selection.clear()
+            render()
+        } else editLibrary({ data,_ ->
+            if (playlist) data.changeList(key) { l -> l.copy(rows=l.rows.filterNot { it.id in ids }) }
+            else LibraryData(data.songs-songs,data.lists.map { l -> l.copy(rows=l.rows.filterNot { it.song in songs }) })
+        }) {
             state.selection.clear()
             render()
         }
@@ -377,8 +401,9 @@ fun MainActivity.actions(items: List<Entry>) {
         val lists = mutableListOf<Pair<String,() -> Unit>>("＋  새 플레이리스트" to { nameList(null,items) })
         vault.lists.forEach { pl ->
             lists += pl.name to {
-                safe {
-                    vault.replace(pl.copy(rows=pl.rows+items.map { Entry(it.song) }))
+                editLibrary({ data,_ ->
+                    data.changeList(pl.id) { it.copy(rows=it.rows+items.map { item -> Entry(item.song) }) }
+                }) {
                     state.selection.clear(); render(); player.toast("${pl.name}에 ${items.size}곡 추가")
                 }
             }
@@ -393,11 +418,12 @@ fun MainActivity.actions(items: List<Entry>) {
     if (track!=null) {
         choices += "앨범 열기" to { go(Page.ALBUM,track.record) }
         choices += "곡 정보" to {
-            prompt(track.title,"${track.singer}\n${track.record}\n\nMP3   ·   ${clock(track.length)}   ·   ${track.size/1024} KiB\n${UriText(track.uri)}") {}
+            val size=if(track.size>0) "   ·   ${track.size/1024} KiB" else ""
+            prompt(track.title,"${track.singer}\n${track.record}\n\n${clock(track.length)}$size\n${UriText(track.uri)}") {}
         }
         choices += "음원 다시 연결" to { pick(RELINK,track.id) }
     }
     choices += (if (page==Page.PLAYLIST || page==Page.QUEUE) "이 목록에서 제거" else "보관함에서 제거") to { removeSongs(items) }
     menu(track?.title ?: "${items.size}곡 선택",choices)
 }
-private fun UriText(uri: String) = if (uri.startsWith("sori-copy:")) "공유한 MP3 · Sori 내부 사본" else android.net.Uri.decode(uri)
+private fun UriText(uri: String) = if (uri.startsWith("sori-copy:")) "Sori 내부 사본" else android.net.Uri.decode(uri)

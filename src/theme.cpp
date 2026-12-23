@@ -152,7 +152,7 @@ bool legacyWave(const Bytes& bytes,Part part) {
     return CryptHashCertificate2(L"SHA256",0,nullptr,bytes.data(),DWORD(bytes.size()),hash.data(),&n)&&
            hash==(part==Part::Logo?logo:record);
 }
-Art picture(const Str& uri,Part part,Skin& skin) {
+Art picture(const Str& uri,Part part,Skin& skin,Bytes* originalBackground) {
     constexpr std::wstring_view png=L"data:image/png;base64,",jpeg=L"data:image/jpeg;base64,";
     size_t start=uri.starts_with(png)?png.size():uri.starts_with(jpeg)?jpeg.size():0;
     const Error invalid{L"이미지는 테마 파일에 포함된 PNG 또는 JPEG만 사용할 수 있습니다."};
@@ -170,6 +170,7 @@ Art picture(const Str& uri,Part part,Skin& skin) {
     const bool backdrop=part==Part::Background||part==Part::Header||part==Part::Player;
     auto img=decodeImage(b,backdrop?1920:part==Part::Cover?640:256);
     if(!img) throw Error{L"테마 이미지가 손상되었거나 1,600만 화소를 초과했습니다."};
+    if(part==Part::Background&&originalBackground) *originalBackground=move(b);
     return img;
 }
 }
@@ -182,7 +183,8 @@ Bytes readThemeFile(const Str& path) {
     if(f.size<=0||f.size>maxThemeSize) throw Error{L"테마 파일은 비어 있지 않아야 하며 최대 12 MiB입니다."};
     return f.read(0,size_t(f.size));
 }
-Style parseTheme(const Bytes& data) {
+Style parseTheme(const Bytes& data,Bytes* originalBackground) {
+    if(originalBackground) originalBackground->clear();
     if(data.empty()||data.size()>maxThemeSize) throw Error{L"테마 파일 크기가 올바르지 않습니다."};
     const char* bytes=reinterpret_cast<const char*>(data.data());
     int len=int(data.size());
@@ -226,7 +228,7 @@ Style parseTheme(const Bytes& data) {
         if(obj.HasKey(L"images")) {
             for(auto pair:obj.GetNamedObject(L"images")) {
                 size_t i=index(stringOf(pair.Key()),true);
-                s->pictures[i]=picture(stringOf(pair.Value().GetString()),Part(i),*s);
+                s->pictures[i]=picture(stringOf(pair.Value().GetString()),Part(i),*s,originalBackground);
             }
         }
         return s;

@@ -3,6 +3,9 @@ plugins {
     id 'org.jetbrains.kotlin.android' version '2.2.21'
 }
 
+def assetSet = "public"
+def target = layout.buildDirectory.dir("soriAssets/${assetSet}")
+
 android {
     namespace 'kr.sori.player'
     compileSdk 35
@@ -10,15 +13,15 @@ android {
         applicationId 'kr.sori.player'
         minSdk 30
         targetSdk 35
-        versionCode 5
-        versionName '1.3.1'
+        versionCode 8
+        versionName '1.4.1'
         testInstrumentationRunner 'kr.sori.player.Checks'
     }
-    def keyDir = rootProject.file(System.getenv('SORI_SIGNING_DIR') ?: 'signing')
     signingConfigs {
         localRelease {
-            storeFile new File(keyDir,'sori.p12')
-            def password = new File(keyDir,'password')
+            def folder = rootProject.file(System.getenv('SORI_SIGNING_DIR') ?: 'signing')
+            storeFile new File(folder,'sori.p12')
+            def password = new File(folder,'password')
             if (password.isFile()) {
                 storePassword password.text.trim()
                 keyAlias 'sori'
@@ -34,42 +37,55 @@ android {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
-    sourceSets.main.assets.srcDir(layout.buildDirectory.dir('soriPublicAssets'))
+    sourceSets.main.assets.srcDir(target)
     androidResources { noCompress += ['ttf'] }
 }
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
+dependencies {
+    // The pinned Gradle 8.9 distribution also ships these exact test jars.
+    def bundled = ['junit-4.13.2.jar','hamcrest-core-1.3.jar'].collect { new File(gradle.gradleHomeDir,"lib/$it") }
+    if (gradle.startParameter.offline && bundled.every { it.isFile() }) {
+        testImplementation files(bundled)
+    } else {
+        testImplementation 'junit:junit:4.13.2'
+    }
+}
 
 // Keep the latest approved Windows files byte for byte. The catalogue lets
 // the phone list themes without decoding every embedded image at launch.
-def publicThemes = ['테마 - 컨템포러리', '테마 - 하이엔드', '테마 - 모던 블랙']
-def sources = files(publicThemes.collect { file("../../output/windows/themes/${it}.soritheme") })
+def themeRoot = file('../../output/windows/themes')
+def permitted = ['테마 - 컨템포러리','테마 - 하이엔드','테마 - 모던 블랙']
+def sources = files(permitted.collect { new File(themeRoot, it + '.soritheme') })
 def bundle = tasks.register('bundleSoriThemes') {
     inputs.files(sources)
-    def target = layout.buildDirectory.dir('soriPublicAssets')
+    inputs.property('assetSet',assetSet)
     outputs.dir(target)
+    // Ensure an unexpected additional output also triggers cleanup.
+    outputs.upToDateWhen { false }
     doLast {
-        def folder = target.get().asFile
+        def folder = temporaryDir.toPath().resolve('generated').toFile()
         folder.mkdirs()
         def catalog = [:]
-        def allowedFiles = ['catalog.json'] as Set
-        (0..<publicThemes.size()).each { n ->
-            allowedFiles.add("theme${n}.soritheme".toString())
-            allowedFiles.add("theme${n}.soritheme.png".toString())
-        }
-        if (folder.listFiles().any { !allowedFiles.contains(it.name) }) {
-            throw new GradleException('Unexpected theme assets. Rebuild in a clean output folder.')
-        }
-        sources.files.sort { it.name }.eachWithIndex { file, i ->
+        def outputs = ['catalog.json'] as Set
+        sources.files.sort { themeRoot.toPath().relativize(it.toPath()).toString() }.eachWithIndex { file, i ->
             def theme = new groovy.json.JsonSlurper().parse(file, 'UTF-8')
             def name = theme.name
-            assert name in publicThemes && file.name == name + '.soritheme' && !catalog.containsKey(name)
+            if (!name || catalog.containsKey(name) || file.name != name + '.soritheme')
+                throw new GradleException("Unexpected or duplicate theme: ${file.name}")
             def asset = "theme${i}.soritheme"
             catalog[name] = asset
+            outputs.add(asset)
             new File(folder, asset).bytes = file.bytes
             // Small cover samples keep the picker from decoding full themes.
-            if (theme.images?.cover) {
-                def bytes = theme.images.cover.split(',', 2)[1].decodeBase64()
+            if (theme.images?.containsKey('cover')) {
+              outputs.add(asset + '.png')
+              try {
+                def cover=theme.images.cover
+                if (!(cover instanceof String) || !(cover ==~ /data:image\/(png|jpeg);base64,[A-Za-z0-9+\/=]+/))
+                    throw new IOException("Expected an embedded PNG or JPEG")
+                def bytes = Base64.decoder.decode(cover.split(',', 2)[1])
                 def original = javax.imageio.ImageIO.read(new ByteArrayInputStream(bytes))
+                if (original == null) throw new IOException("Unsupported or damaged image")
                 def edge = Math.min(original.width,original.height)
                 def crop = original.getSubimage((original.width-edge).intdiv(2),(original.height-edge).intdiv(2),edge,edge)
                 def icon = new java.awt.image.BufferedImage(144,144,java.awt.image.BufferedImage.TYPE_INT_ARGB)
@@ -78,10 +94,39 @@ def bundle = tasks.register('bundleSoriThemes') {
                     g.setRenderingHint(java.awt.RenderingHints.KEY_INTERPOLATION,java.awt.RenderingHints.VALUE_INTERPOLATION_BICUBIC)
                     g.drawImage(crop,0,0,144,144,null)
                 } finally { g.dispose() }
-                javax.imageio.ImageIO.write(icon,'png',new File(folder,asset + '.png'))
+                if (!javax.imageio.ImageIO.write(icon,'png',new File(folder,asset + '.png')))
+                    throw new IOException("No PNG encoder")
+              } catch (Exception failure) {
+                throw new GradleException("Cannot build the cover for ${file.name}: ${failure.message}",failure)
+              }
             }
         }
         new File(folder, 'catalog.json').setText(groovy.json.JsonOutput.toJson(catalog), 'UTF-8')
+        project.sync {
+            from(folder) { include outputs }
+            into target
+        }
     }
 }
 tasks.named('preBuild').configure { dependsOn(bundle) }
+
+// Windows Java reads @argfiles using the native code page. Keep Korean project
+// paths out of that file and pass the same classpath as escaped file URIs.
+if (System.getProperty('os.name').startsWith('Windows') && !java.nio.charset.StandardCharsets.US_ASCII.newEncoder().canEncode(projectDir.path)) {
+    afterEvaluate {
+        tasks.withType(Test).all { testTask ->
+            def original = testTask.classpath
+            def location = java.util.UUID.nameUUIDFromBytes(projectDir.absolutePath.getBytes('UTF-8'))
+            def bridge = tasks.register("pathFor${testTask.name.capitalize()}", Jar) {
+                archiveFileName = "${testTask.name}.jar"
+                destinationDirectory = new File(System.getProperty('java.io.tmpdir'),"sori-test-path-${location}")
+                inputs.files(original).withPropertyName('testLibraries').withNormalizer(ClasspathNormalizer)
+                def entries = providers.provider { original.files.collect { it.toURI().toASCIIString() }.join(' ') }
+                inputs.property('paths',entries)
+                manifest.attributes('Class-Path':entries)
+            }
+            testTask.inputs.files(original).withPropertyName('originalTestClasses').withNormalizer(ClasspathNormalizer)
+            testTask.classpath = files(bridge)
+        }
+    }
+}

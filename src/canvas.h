@@ -221,7 +221,7 @@ struct Canvas {
         auto x=b.x,y=b.y,s=b.w;
         constexpr Color hues[][4]={{0xb0dfd3,0xff8051,0x207972,0x123848},
             {0xffd59f,0xf56138,0xc2553e,0x693344},{0xbac7ed,0xffde88,0x7265a7,0x373f6b},{0xb9dfb7,0xfff0a6,0x489579,0x154953}};
-        auto p=hues[id%4];
+        auto p=hues[static_cast<unsigned>(id)%4];
         // Apply the requested corners to every layer of the fallback sleeve.
         ComPtr<ID2D1RoundedRectangleGeometry> mask;
         ComPtr<ID2D1Layer> layer;

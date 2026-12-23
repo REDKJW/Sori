@@ -3,7 +3,7 @@ package kr.sori.player
 import android.media.PlaybackParams
 
 enum class PlaybackRate(val factor: Float, val label: String) {
-    HALF(.5f,"0.5×"), THREE_QUARTERS(.75f,"0.75×"), NORMAL(1f,"1×"),
+    HALF(.5f,"0.5×"), THREE_QUARTERS(.75f,"0.75×"), NORMAL(1f,"1×"), ONE_AND_QUARTER(1.25f,"1.25×"),
     ONE_AND_HALF(1.5f,"1.5×"), DOUBLE(2f,"2×"), TWO_AND_HALF(2.5f,"2.5×"), TRIPLE(3f,"3×");
 
     fun parameters(): PlaybackParams = PlaybackParams().allowDefaults()

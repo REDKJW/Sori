@@ -131,6 +131,16 @@ class Queue {
 }
 
 data class Line(val ms: Long, val text: String)
+
+// null means this entry's metadata is still loading. Keep the previous
+// view while restoring the same entry, including a manual return to cover.
+fun showLyricPage(manual:Boolean?,embedded:Boolean?,previous:Boolean,hasLink:Boolean):Boolean = when {
+    manual==false -> false
+    embedded==null -> manual ?: previous
+    manual==true -> embedded || hasLink
+    else -> embedded
+}
+
 class Words(val lines: List<Line>) {
     private val stamps = lines.map { it.ms }.filter { it >= 0 }.distinct().sorted()
     val timed get() = stamps.isNotEmpty()

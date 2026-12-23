@@ -10,7 +10,7 @@ fun MainActivity.jump(key: String) {
     val ms=prefs.getInt(key,5)*1000L
     player.seek(player.position()+if (key=="left" || key=="down") -ms else ms)
 }
-private fun MainActivity.slider(value: Int,limit: Int,desc: String,drag: (Int)->Unit,commit: (Int)->Unit): SeekBar {
+private fun MainActivity.slider(role: SliderRole,value: Int,limit: Int,desc: String,drag: (Int)->Unit,commit: (Int)->Unit): SeekBar {
     val bar=SeekBar(this)
     bar.max=limit
     bar.progress=value
@@ -36,7 +36,7 @@ private fun MainActivity.slider(value: Int,limit: Int,desc: String,drag: (Int)->
     bar.setOnKeyListener { _,code,event ->
         if (event.action!=KeyEvent.ACTION_DOWN || code !in 21..22) false
         else {
-            if (limit==100) {
+            if (role==SliderRole.VOLUME) {
                 val step=prefs.getInt("step",5)
                 bar.progress=(bar.progress+if(code==21) -step else step).coerceIn(0,100)
                 drag(bar.progress)
@@ -107,7 +107,7 @@ fun MainActivity.footer() {
         }
         val time=row()
         val elapsed=label(clock(position),13,text,600,true)
-        val seek=slider(position.toInt(),duration,"재생 위치",{ elapsed.text=clock(it.toLong()) },{player.seek(it.toLong())})
+        val seek=slider(SliderRole.POSITION,position.toInt(),duration,"재생 위치",{ elapsed.text=clock(it.toLong()) },{player.seek(it.toLong())})
         val wide=if (duration>5999999 || resources.configuration.fontScale>1.25) 64 else 46
         time.put(elapsed,wide,48)
         time.put(seek,0,48,1f)
@@ -149,7 +149,7 @@ fun MainActivity.footer() {
         var muted=prefs.getBoolean("muted",false)
         var volume=prefs.getInt("volume",65)
         val amount=label("$volume%",13,text,500,true)
-        val vol=slider(volume,100,"앱 음량",{
+        val vol=slider(SliderRole.VOLUME,volume,100,"앱 음량",{
             volume=it; amount.text=getString(R.string.volume,volume); player.volume(it,muted)
         },{})
         if (jump && availableWidth<400) {
@@ -233,10 +233,10 @@ fun MainActivity.trackDetails(title: String,artist: String,record: String,source
     action(icon("favorite",if(fav)"즐겨찾기 해제" else "즐겨찾기 추가",skin[if(fav)"accent" else "sub"],fav,23) {
         source?.let { favorite(it) }
     })
-    val linked=source!=null && source.lyrics.isNotBlank()
+    val linked=source!=null && (source.lyrics.isNotBlank() || words!=null)
     val primary=!linked && skin.primaryLyrics
     val lyrics=button(if (linked) "가사 보기" else "가사 파일 연결",primary,if(primary)"primaryButton" else "chip") {
-        if (linked) { state.lyrics=true;state.follow=true;state.index=0;state.offset=0;render(false) }
+        if (linked) { selectLyrics(true);render(false) }
         else if (source!=null) pick(LYRICS,source.id)
     }
     lyrics.pad(10,10)
@@ -247,19 +247,24 @@ fun MainActivity.trackDetails(title: String,artist: String,record: String,source
     return stack
 }
 private fun MainActivity.lyricsMenu(s: Song) {
+    if (s.lyrics.isEmpty()) {
+        menu("내장 가사",listOf("가사 파일 연결" to { pick(LYRICS,s.id) }))
+        return
+    }
     menu("가사",listOf(
-        "가사 파일 변경" to { pick(LYRICS,s.id) },
+        (if (lyricsError) "가사 파일 다시 연결" else "가사 파일 변경") to { pick(LYRICS,s.id) },
         "연결 해제" to {
-            safe {
-                vault.replace(s.copy(lyrics="",cp949=false))
-                player.docs.releaseUnused(listOf(s.lyrics),vault.songs.values)
-                state.lyrics=false;state.offset=0;render(false)
+            editLibrary({ data,_ ->
+                val current=data.songs.getValue(s.id)
+                require(current.lyrics==s.lyrics)
+                data.replace(current.copy(lyrics="",cp949=false))
+            }) {
+                selectLyrics(false);render(false)
             }
         }
     ))
 }
 private fun MainActivity.lyricPage(s: Song): View {
-    if (s.lyrics.isEmpty()) { state.lyrics=false;return now() }
     val body=column()
     val head=row()
     head.pad(12,4)
@@ -268,6 +273,9 @@ private fun MainActivity.lyricPage(s: Song): View {
     head.put(icon("more","가사 관리") { lyricsMenu(s) },48,48)
     body.put(head)
     val source=words
+    if (source!=null && lyricsError) {
+        body.put(button("내장 가사 표시 중 · 외부 가사 다시 연결") { pick(LYRICS,s.id) },gap=6,side=16)
+    }
     if (source==null) {
         body.put(label(if(lyricsError) "가사 파일을 다시 연결하세요." else "가사를 읽는 중입니다.",16,skin["sub"],500,true),MATCH,0,1f)
         return body

@@ -7,6 +7,11 @@ namespace {
 constexpr wchar_t windowClass[]=L"SoriPlayer.Main.1";
 LRESULT CALLBACK inputProc(HWND h,UINT m,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR data) {
     auto& a=*reinterpret_cast<App*>(data);
+    if(m==WM_NCDESTROY) {
+        RemoveWindowSubclass(h,inputProc,1);
+        if(a.edit==h) a.edit=nullptr;
+        return DefSubclassProc(h,m,wp,lp);
+    }
     if(m==WM_KEYDOWN) {
         if(wp==VK_TAB) {a.key(VK_TAB,GetKeyState(VK_SHIFT)<0,false);return 0;}
         if(wp==VK_ESCAPE||wp==VK_RETURN) {
@@ -47,11 +52,35 @@ void App::open(HWND window) {
     init();
     edit=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|ES_AUTOHSCROLL|WS_TABSTOP,
         0,0,0,0,hwnd,HMENU(101),GetModuleHandleW(nullptr),nullptr);
-    SetWindowSubclass(edit,inputProc,1,DWORD_PTR(this));
+    if(!edit||!SetWindowSubclass(edit,inputProc,1,DWORD_PTR(this)))
+        throw Error{L"검색 입력창을 초기화할 수 없습니다."};
     setScale(*this,GetDpiForWindow(hwnd));
-    restoreTheme();
     RECT rect;GetClientRect(hwnd,&rect);W=rect.right/scale;H=rect.bottom/scale;
     worker.start(hwnd);
+    loadLibraryState();
+    DragAcceptFiles(hwnd,TRUE);
+    SetTimer(hwnd,1,80,nullptr);
+}
+void App::retryLibrary() {
+    if(store.writable()||databasePath.empty()||!store.busy()) return;
+    if(inFlight) {note(L"음원 추가가 끝나면 다시 시도하세요.");return;}
+    if((!lib.songs.empty()||!lib.lists.empty())&&
+       !confirm(L"임시 보관함과 임시 설정 대신 저장된 보관함을 열까요? 임시 변경 사항은 사라집니다.",L"보관함 다시 열기")) return;
+    if(!store.open(databasePath,lib)) {
+        note(store.busy()?L"아직 다른 작업에서 보관함을 사용 중입니다.":L"보관함을 읽지 못해 임시 모드를 유지합니다.");
+        return;
+    }
+    player.stop();state=Stopped;segment={};automatic=false;deviceLost=false;sessionDirty=false;
+    missing.clear();failed.clear();problem.clear();hiddenLyrics=0;
+    ++lyricToken;words={};lyricHeights.clear();lyricError.clear();
+    for(auto id:fetching) ++revisions[id];
+    covers.clear();bitmaps.clear();lastArtUse.clear();retryArt.clear();fetching.clear();visibleArt.clear();
+    leaveThemes();history.clear();v={};focus=-1;
+    note(L"저장된 보관함을 열었습니다.");
+    loadLibraryState();
+}
+void App::loadLibraryState() {
+    restoreTheme();
     setGain(); rebuild(true); updateEdit(true);
     if(song()) {
         state=Paused;loadArt(q.current());loadLyrics();
@@ -71,11 +100,17 @@ void App::open(HWND window) {
             });
         });
     }
-    DragAcceptFiles(hwnd,TRUE);
-    SetTimer(hwnd,1,80,nullptr);
 }
 void App::paint() {
-    PAINTSTRUCT ps; BeginPaint(hwnd,&ps);
+    PAINTSTRUCT ps{};
+    BeginPaint(hwnd,&ps);
+    struct FinishPaint {
+        HWND h; PAINTSTRUCT& ps;
+        ~FinishPaint(){ EndPaint(h,&ps); }
+    } finish{hwnd,ps};
+#ifdef SORI_TESTING
+    if(GetPropW(hwnd,L"Sori.Test.FailPaint")) throw Error{L"Test paint failure"};
+#endif
     if(!target) {
         RECT r; GetClientRect(hwnd,&r);
         auto props=D2D1::RenderTargetProperties();
@@ -84,9 +119,10 @@ void App::paint() {
             D2D1::SizeU(UINT(max(1L,r.right)),UINT(max(1L,r.bottom)))),&target),L"재생 화면을 열 수 없습니다.");
         attach(target.Get());
     }
-    rt->BeginDraw();draw();
+    rt->BeginDraw();
+    try { draw(); }
+    catch(...) { rt->EndDraw(); throw; }
     if(FAILED(rt->EndDraw())) {attach(nullptr);target.Reset();refresh();}
-    EndPaint(hwnd,&ps);
 }
 void App::resetWindowSize() {
     if(!hwnd||restoringWindow||interactiveMove) return;
@@ -149,7 +185,9 @@ LRESULT CALLBACK windowProc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp) {
             return 0;
         }
         case WM_DISPLAYCHANGE:
+        case WM_THEMECHANGED:
         case WM_SETTINGCHANGE:
+            if(m!=WM_DISPLAYCHANGE&&a.edit) a.syncSystemTheme();
             if(m==WM_DISPLAYCHANGE||wp==SPI_SETWORKAREA) a.displayChangeDue=GetTickCount64()+300;
             break;
         case WM_ENTERSIZEMOVE: a.interactiveMove=true;break;
@@ -174,7 +212,9 @@ LRESULT CALLBACK windowProc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp) {
             }
             return 0;
         case WM_ERASEBKGND: return 1;
-        case WM_PAINT: a.paint();return 0;
+        case WM_PAINT:
+            if(!a.fatalError.empty()) {ValidateRect(hwnd,nullptr);return 0;}
+            a.paint();return 0;
         case WM_CTLCOLOREDIT: {
             auto dc=HDC(wp);
             SetTextColor(dc,colorRef(a.c.text));SetBkColor(dc,colorRef(a.c.field));
@@ -194,7 +234,7 @@ LRESULT CALLBACK windowProc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp) {
                 Str name(len+1,0); name.resize(DragQueryFileW(drop,i,name.data(),len+1)); names.push_back(move(name));
             }
             DragFinish(drop);
-            if(!a.modal&&!names.empty()) {
+            if(!a.modal&&!a.dialogDepth&&!a.closing&&!names.empty()) {
                 if(names.size()==1&&lower(names[0]).ends_with(L".soritheme")) {
                     if(a.v.page!=Page::Themes) a.go(Page::Themes);
                     a.previewThemeFile(names[0]);
@@ -203,14 +243,20 @@ LRESULT CALLBACK windowProc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp) {
             return 0;
         }
         case WM_TIMER:
-            if(!a.closing) {
+            if(!a.closing&&a.dialogDepth&&!a.closePending) {
+                // Audio end and device events must keep progressing in native message loops.
+                a.processPlayback();
+            } else if(!a.closing&&!a.dialogDepth) {
                 if(a.displayChangeDue&&GetTickCount64()>=a.displayChangeDue&&
                    !a.interactiveMove&&!IsIconic(hwnd)&&!IsZoomed(hwnd))
                     restoreDisplays(a,currentDisplays());
                 a.tick();
             }
             return 0;
-        case Ready: if(!a.closing) a.worker.process();return 0;
+        case Ready:
+            if(a.dialogDepth) a.readyDeferred=true;
+            else if(!a.closing) a.worker.process();
+            return 0;
         case WM_KILLFOCUS:
             if(a.rateChoice>=0) a.setRate(-1);
             break;
@@ -225,11 +271,16 @@ LRESULT CALLBACK windowProc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp) {
         }
         case WM_LBUTTONDOWN:case WM_LBUTTONUP:case WM_LBUTTONDBLCLK:case WM_RBUTTONUP:
             a.mouse(m,GET_X_LPARAM(lp)/a.scale,GET_Y_LPARAM(lp)/a.scale);return 0;
-        case WM_CAPTURECHANGED: a.pressed=-1; a.drag=0; a.backgroundPress.reset();return 0;
+        case WM_CANCELMODE: a.cancelRowDrag();break;
+        case WM_CAPTURECHANGED: a.cancelRowDrag();a.pressed=-1; a.drag=0; a.backgroundPress.reset();return 0;
         case WM_SETCURSOR:
             if(LOWORD(lp)==HTCLIENT&&a.which(a.mouseX,a.mouseY)>=0) {SetCursor(LoadCursorW(nullptr,IDC_HAND));return TRUE;}
             break;
         case WM_CLOSE:
+            if(a.closing) return 0;
+            if(a.dialogDepth) {a.closePending=a.closeDeferred=true;return 0;}
+            a.closePending=false;
+            if(!a.fatalError.empty()) {DestroyWindow(hwnd);return 0;}
             if(a.modal) {a.closeInput(false);return 0;}
             a.closing=true;
             rememberWindow(hwnd,a.prefs);
@@ -238,11 +289,27 @@ LRESULT CALLBACK windowProc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp) {
                 !a.confirm(L"저장하지 못했습니다. 마지막으로 저장된 데이터를 유지하고 종료할까요?",L"저장 오류")) {
                 a.closing=false;return 0;
             }
-            a.player.stop(); KillTimer(hwnd,1); DestroyWindow(hwnd);return 0;
-        case WM_DESTROY: setTaskbarIdentity(hwnd,false);PostQuitMessage(0);return 0;
+            DestroyWindow(hwnd);return 0;
+        case WM_DESTROY:
+            a.closing=true; a.worker.quit=true; KillTimer(hwnd,1);
+            a.player.stop();
+            setTaskbarIdentity(hwnd,false);
+            PostQuitMessage(a.fatalError.empty()?0:1);
+            return 0;
+        case WM_NCDESTROY:
+            SetWindowLongPtrW(hwnd,GWLP_USERDATA,0);
+            a.hwnd=nullptr; a.edit=nullptr;
+            break;
         }
     } catch(const Error& e) {
-        if(m==WM_CREATE||m==WM_PAINT) {a.show(e.why,MB_ICONERROR);PostQuitMessage(1);return -1;}
+        if(m==WM_CREATE) {a.fatalError=e.why;return -1;}
+        if(m==WM_PAINT) {
+            // Keep App alive through the destruction of the parent and its controls.
+            a.fatalError=e.why;
+            if(a.dialogDepth) a.closeDeferred=true;
+            else DestroyWindow(hwnd);
+            return 0;
+        }
         a.note(e.why);
         return 0;
     }
@@ -256,10 +323,11 @@ HWND createPlayerWindow(App& app,HINSTANCE instance,const Str& database) {
     wc.hIconSm=playerIcon(instance,SM_CXSMICON,GetDpiForSystem());
     RegisterClassExW(&wc);
     // Resolve the position before creation so the first layout uses the target monitor's DPI.
+    app.databasePath=database;
     app.store.open(database,app.lib);
     auto r=selectWindowFrame(app.store,app.prefs,currentDisplays());
     app.restoringWindow=true;
-    HWND window=CreateWindowExW(0,windowClass,L"Sori  ·  로컬 MP3 플레이어",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,
+    HWND window=CreateWindowExW(0,windowClass,L"Sori  ·  로컬 오디오 플레이어",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,
         r.left,r.top,r.right-r.left,r.bottom-r.top,nullptr,nullptr,instance,&app);
     RECT created{};
     if(window&&GetWindowRect(window,&created)&&!EqualRect(&created,&r))
@@ -270,19 +338,37 @@ HWND createPlayerWindow(App& app,HINSTANCE instance,const Str& database) {
 int launch(HINSTANCE instance,int cmd) {
     App app;
     HWND window=createPlayerWindow(app,instance,dataPath());
-    if(!window) return 1;
-    ShowWindow(window,cmd);UpdateWindow(window);
-    refreshShellIconOnUpgrade(app.store);
-    MSG msg{};
-    while(GetMessageW(&msg,nullptr,0,0)>0) {TranslateMessage(&msg);DispatchMessageW(&msg);}
-    return int(msg.wParam);
+    int result=1;
+    if(window) {
+        ShowWindow(window,cmd);
+        if(app.hwnd) UpdateWindow(window);
+        if(app.hwnd) refreshShellIconOnUpgrade(app.store);
+        MSG msg{};
+        while(app.hwnd) {
+            auto status=GetMessageW(&msg,nullptr,0,0);
+            if(status<=0) {if(!status) result=int(msg.wParam);break;}
+            TranslateMessage(&msg);DispatchMessageW(&msg);
+        }
+        if(app.hwnd) DestroyWindow(window);
+        else if(app.fatalError.empty()) result=0;
+    }
+    if(!app.fatalError.empty()) {
+        MessageBoxW(nullptr,app.fatalError.c_str(),L"Sori",MB_ICONERROR);
+        return 1;
+    }
+    return result;
 }
 }
 int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int cmd) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     auto lock=CreateMutexW(nullptr,FALSE,L"Local\\SoriPlayer.Single.1");
     if(lock&&GetLastError()==ERROR_ALREADY_EXISTS) {
-        if(auto previous=FindWindowW(sori::windowClass,nullptr)) {
+        HWND previous=FindWindowW(sori::windowClass,nullptr);
+        for(int attempt=0;!previous&&attempt<40;++attempt) {
+            Sleep(50);
+            previous=FindWindowW(sori::windowClass,nullptr);
+        }
+        if(previous) {
             ShowWindow(previous,SW_RESTORE);SetForegroundWindow(previous);
         }
         CloseHandle(lock);return 0;

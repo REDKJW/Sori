@@ -3,12 +3,9 @@ package kr.sori.player
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
 import java.io.InputStream
 import java.io.OutputStream
 import java.security.MessageDigest
-import java.util.concurrent.Executors
 
 fun fingerprint(input: InputStream, output: OutputStream?=null, limit: Long=Long.MAX_VALUE): String {
     val hash=MessageDigest.getInstance("SHA-256")
@@ -54,7 +51,7 @@ class AudioIndex(songs: Collection<Song>, private val read: (Song)->String) {
     }
 }
 
-data class AudioRequest(val uris: List<Uri>,val shared: Boolean,val persistable: Boolean)
+data class AudioRequest(val uris: List<Uri>,val shared: Boolean,val persistable: Boolean,val allowCopies:Boolean=shared)
 
 @Suppress("DEPRECATION")
 fun sharedRequest(intent: Intent, readable: (Uri)->Boolean): AudioRequest? {
@@ -82,81 +79,132 @@ fun sharedRequest(intent: Intent, readable: (Uri)->Boolean): AudioRequest? {
         true,intent.flags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION != 0)
 }
 
-data class AudioResult(val added: List<Song>,val duplicate: Int,val failed: List<String>,val shared: Boolean) {
-    val summary get()="${added.size}곡 추가 · 중복 $duplicate · 읽기 실패 ${failed.size}"
+class AudioResult(val shared: Boolean) {
+    val added=mutableListOf<Song>()
+    val failed=mutableListOf<String>()
+    val needCopy=mutableListOf<Uri>()
+    var duplicate=0
+    val repaired=mutableSetOf<String>()
+    val restored get()=repaired.size
+    var saveFailed=false
+    val summary get()="${added.size}곡 추가 · 중복 $duplicate" +
+        (if (restored>0) " · 연결 복구 $restored" else "") +
+        (if (failed.isNotEmpty()) " · 읽기 실패 ${failed.size}" else "") +
+        (if (saveFailed) " · 저장 실패로 중단" else "") +
+        (if (needCopy.isNotEmpty()) " · 사본 필요 ${needCopy.size}" else "")
 }
 
-// One serial import queue across cold start, warm shares and document picker.
-// Only the main thread commits to the service's current Vault.
+private data class Incoming(val uri:Uri,val item:Song,val staged:Boolean,val previous:Song?)
+
+// Prepare slow reads ahead of the serial commit. Recheck URI and digest after
+// other edits have had a chance to change the library.
 class AudioImports(private val owner: Playback) {
     private val vault get()=owner.vault
     private val docs get()=owner.docs
-    private val worker=Executors.newSingleThreadExecutor()
-    private val main=Handler(Looper.getMainLooper())
     private val requests=ArrayDeque<AudioRequest>()
     var completed: ((AudioResult)->Unit)?=null
     val busy get()=requests.isNotEmpty()
-    fun close() {
-        completed=null
-        worker.shutdown()
-    }
+    @Volatile private var closed=false
+    fun close() { completed=null;closed=true;requests.clear() }
     fun offer(request: AudioRequest) {
         if (request.uris.isEmpty()) { owner.toast("공유 파일을 읽을 수 없습니다.");return }
-        if (vault.temporary && request.shared) { owner.toast("임시 보관함에는 공유 파일을 저장할 수 없습니다.");return }
-        requests.addLast(request)
+        if (vault.temporary) { owner.toast("임시 보관함에는 파일을 저장할 수 없습니다.");return }
+        requests.addLast(request.copy(uris=request.uris.distinct()))
         if (requests.size==1) start()
     }
     private fun start() {
         val request=requests.first()
-        val before=vault.songs.values
-        val temporary=vault.temporary
-        if (request.uris.size>8) owner.toast("MP3 ${request.uris.size}개를 확인하고 있습니다.")
-        worker.execute {
-            val index=AudioIndex(before,docs::digest)
-            val existing=before.mapTo(mutableSetOf()) { it.uri }
-            val added=mutableListOf<Song>()
-            val failed=mutableListOf<String>()
-            var duplicate=0
-            for (uri in request.uris) {
-                if (worker.isShutdown) break
-                if (uri.toString() in existing) { duplicate++;continue }
+        if (request.uris.size>8) owner.toast("음원 ${request.uris.size}개를 확인하고 있습니다.")
+        batch(request,0,AudioResult(request.shared))
+    }
+    private fun batch(request:AudioRequest,offset:Int,total:AudioResult,copies:List<Uri>?=null) {
+        val end=minOf(offset+12,request.uris.size)
+        val part=AudioResult(request.shared)
+        val retry=mutableListOf<Uri>()
+        val documents=docs
+        vault.prepareAudio({ snapshot,stage ->
+            val index=AudioIndex(snapshot.values,documents::digest)
+            val existing=snapshot.values.associateBy { it.uri }
+            val prepared=mutableListOf<Incoming>()
+            val permissions=documents.Links()
+            for (uri in copies ?: request.uris.subList(offset,end)) {
+                if (closed) break
                 try {
-                    val track=if (request.shared && !request.persistable) docs.copyShare(uri,index::duplicate)
-                    else {
-                        val source=runCatching { docs.inspect(uri).let { it.copy(digest=docs.digest(it)) } }
-                        val song=source.getOrNull()
-                        when {
-                            song!=null && index.duplicate(song.size,song.digest) -> null
-                            song!=null && (temporary || runCatching { docs.keep(uri) }.isSuccess) -> song
-                            request.shared -> docs.copyShare(uri,index::duplicate)
-                            else -> error("Cannot keep audio reference")
+                    val old=existing[uri.toString()]
+                    if (old!=null && permissions.held(uri)) { part.duplicate++;continue }
+                    val direct=if (copies==null && request.persistable) try {
+                        documents.inspect(uri).let { it.copy(digest=documents.digest(it)) }
+                    } catch (_:NeedsAudioCopy) {
+                        if (!request.allowCopies) { part.needCopy.add(uri);continue }
+                        null
+                    } catch (failure:Exception) {
+                        // Some share providers only support openInputStream.
+                        if (!request.allowCopies || failure is AudioProblem) throw failure
+                        null
+                    } else null
+                    val item=direct ?: if (request.allowCopies) stage.copy(uri) else throw NeedsAudioCopy()
+                    if (old==null) {
+                        // Measure old, digest-less candidates here. The final
+                        // duplicate decision uses the then-current library.
+                        index.duplicate(item.size,item.digest)
+                    } else require(old.matchesSource(item.size,item.digest) &&
+                        (old.digest.isNotBlank() || old.length==item.length))
+                    prepared.add(Incoming(uri,item,direct==null,old))
+                } catch (e:Exception) {
+                    val name=runCatching { documents.info(uri).name }.getOrNull().orEmpty().ifBlank { "이름 없는 음원" }
+                    part.failed.add("$name · "+((e as? AudioProblem)?.reason ?: "파일을 읽지 못했습니다"))
+                }
+            }
+            val commit:LibraryEdit={ data,links ->
+                val current=index.merge(data.songs,emptyList())
+                val byUri=current.values.associateBy { it.uri }
+                val hashes=current.values.mapTo(hashSetOf()) { it.digest }
+                val updates=mutableListOf<Song>()
+                for ((uri,item,staged,previous) in prepared) {
+                    val old=byUri[uri.toString()]
+                    when {
+                        old!=null && links.held(uri) -> { part.duplicate++;continue }
+                        previous?.id!=old?.id || old!=null && (!old.matchesSource(item.size,item.digest) ||
+                            old.digest.isBlank() && old.length!=item.length) -> {
+                            part.failed.add("${item.title} · 기존 연결이 변경됐습니다")
+                            continue
                         }
+                        old==null && item.digest in hashes -> { part.duplicate++;continue }
                     }
-                    existing.add(uri.toString())
-                    if (track==null) duplicate++ else { index.add(track);added.add(track) }
-                } catch (_: Exception) {
-                    failed.add(runCatching { docs.info(uri).name }.getOrDefault("읽을 수 없는 파일"))
+                    if (staged) links.adopt(stage,item)
+                    else if (!links.keep(uri)) {
+                        if (request.allowCopies) retry.add(uri) else part.needCopy.add(uri)
+                        continue
+                    }
+                    hashes.add(item.digest)
+                    if (old==null) part.added.add(item)
+                    else {
+                        updates.add(old.copy(uri=item.uri,size=item.size,modified=item.modified,digest=item.digest))
+                        part.repaired.add(old.id)
+                    }
                 }
+                val records=index.merge(data.songs,part.added+updates)
+                if (records===data.songs) data else data.copy(songs=records)
             }
-            main.post {
-                if (worker.isShutdown) {
-                    docs.releaseUnused(added.map { it.uri },vault.songs.values)
-                    return@post
+            commit
+        }) { saved ->
+            if (closed) return@prepareAudio
+            if (saved.isSuccess) {
+                total.added+=part.added;total.failed+=part.failed;total.needCopy+=part.needCopy
+                total.duplicate+=part.duplicate;total.repaired+=part.repaired
+                if (owner.song?.let { it.id in part.repaired }==true) owner.error=""
+                if (retry.isNotEmpty()) {
+                    batch(request,offset,total,retry)
+                    return@prepareAudio
                 }
-                val saved=runCatching {
-                    val records=index.merge(vault.songs,added)
-                    if (records!==vault.songs) vault.update(records)
-                }.isSuccess
-                if (!saved) {
-                    docs.releaseUnused(added.map { it.uri },vault.songs.values)
-                    owner.toast("보관함을 저장하지 못했습니다.")
-                } else {
-                    val result=AudioResult(added,duplicate,failed,request.shared)
-                    completed?.invoke(result) ?: owner.toast(result.summary)
+                if (end<request.uris.size) {
+                    batch(request,end,total)
+                    return@prepareAudio
                 }
-                requests.removeFirst()
-                if (busy) start()
-            }
+            } else total.saveFailed=true
+            requests.removeFirst()
+            completed?.invoke(total) ?: owner.toast(total.summary)
+            if (busy) start()
         }
     }
 }

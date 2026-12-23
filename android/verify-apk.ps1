@@ -1,29 +1,26 @@
+param([string]$Candidate)
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot\..").Path
-$apk=Get-Item -LiteralPath "$root\output\android\Sori-1.3.1-release.apk"
+$official = !$Candidate
+$profileDir = 'public'
+if (!$Candidate) { $Candidate="$root\output\android\Sori-1.4.1-release.apk" }
+$apk=Get-Item -LiteralPath $Candidate
 if (!$env:JAVA_HOME) { $env:JAVA_HOME = "$env:ProgramFiles\Android\Android Studio\jbr" }
 if (!$env:ANDROID_HOME) { $env:ANDROID_HOME = "$HOME\AppData\Local\Android\Sdk" }
-$tools=(Get-ChildItem "$env:ANDROID_HOME/build-tools" -Directory | Sort-Object Name -Descending | Select-Object -First 1).FullName
+. "$PSScriptRoot/apk-tools.ps1"
+$tools=Get-SoriBuildTools
+if ($official) {
+    Assert-SoriReleaseSigner $tools $apk.FullName
+    if ((Get-FileHash -LiteralPath $apk.FullName).Hash -ne "921d4d0769783535f82c887ad71108c0c828bd5dec456ee483eac59c6ab5a08d") { throw 'Official package checksum mismatch' }
+}
 & "$tools/apksigner.bat" verify --verbose $apk.FullName
 if ($LASTEXITCODE) { throw 'APK signature check failed' }
-function Get-SoriSigner([string]$path) {
-    $cert=& "$tools/apksigner.bat" verify --print-certs $path
-    if ($LASTEXITCODE) { throw 'Invalid signer' }
-    $result=$cert | Select-String 'certificate SHA-256 digest:'
-    if (!$result) { throw 'Missing signing certificate' }
-    return $result.Line
-}
-$original=Join-Path $root 'output/android/Sori-1.3.0-release.apk'
-if (Test-Path -LiteralPath $original) {
-    if ((Get-SoriSigner $original) -ne (Get-SoriSigner $apk.FullName)) { throw "Signer changed" }
-    Write-Output 'Signing certificate matches 1.3.0'
-}
 & "$tools/zipalign.exe" -c -P 16 4 $apk.FullName
 if ($LASTEXITCODE) { throw 'APK alignment check failed' }
 $manifest=& "$tools/aapt2.exe" dump badging $apk.FullName
 if ($LASTEXITCODE) { throw 'Manifest missing' }
 $manifest | Select-String '^package:|^sdkVersion:|^targetSdkVersion:|^uses-permission:|^launchable-activity:'
-if (!($manifest -match "package: name='kr.sori.player'") -or ($manifest -match 'application-debuggable')) { throw 'Wrong variant' }
+if (!($manifest -match "package: name='kr\.sori\.player' versionCode='8' versionName='1\.4\.1'") -or ($manifest -match 'application-debuggable')) { throw 'Wrong variant' }
 $allowed=@('android.permission.FOREGROUND_SERVICE','android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK','android.permission.WAKE_LOCK')
 $permissions=@($manifest | ForEach-Object { if ($_ -match "^uses-permission: name='([^']+)'") { $Matches[1] } })
 if (Compare-Object $allowed $permissions) { throw 'Unexpected permissions' }
@@ -48,19 +45,41 @@ try {
     Write-Output '4 fonts and licenses verified'
     $reader=[IO.StreamReader]::new($bundle.GetEntry('assets/catalog.json').Open())
     try { $catalog=$reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
-    $sources=@(foreach ($name in '컨템포러리','하이엔드','모던 블랙') {
-        Get-Item -LiteralPath "$root/output/windows/themes/테마 - $name.soritheme"
-    })
-    $assets=@($bundle.Entries | Where-Object { $_.FullName -match '^assets/.*\.soritheme$' })
-    if ($assets.Count -ne $sources.Count -or !$bundle.GetEntry('classes.dex')) { throw 'Incomplete APK' }
-    foreach ($file in $sources) {
-        $name=(Get-Content -LiteralPath $file.FullName -Raw -Encoding utf8 | ConvertFrom-Json).name
-        $entry=$bundle.GetEntry("assets/$($catalog.$name)")
+    $themes="$root/output/windows/themes"
+    $sources=@(
+        foreach ($name in '테마 - 컨템포러리','테마 - 하이엔드','테마 - 모던 블랙') {
+            Get-Item -LiteralPath "$themes/$name.soritheme"
+        }
+    )
+    if (@($catalog.PSObject.Properties).Count -ne $sources.Count) { throw 'Unexpected theme count' }
+    $expected=@('assets/catalog.json')
+    $expected+=@($faces | ForEach-Object { "assets/fonts/$_.ttf"; "assets/fonts/$_-OFL.txt" })
+    $expected+='assets/fonts/NOTICE.txt'
+    if (@($catalog.PSObject.Properties).Count -ne $sources.Count -or !$bundle.GetEntry('classes.dex')) { throw 'Incomplete APK' }
+    function Assert-SoriAsset([string]$asset,[string]$source) {
+        $entry=$bundle.GetEntry("assets/$asset")
+        if (!$entry) { throw "Missing asset $asset" }
         $stream=$entry.Open()
         try { $hash=(Get-FileHash -InputStream $stream -Algorithm SHA256).Hash } finally { $stream.Dispose() }
-        if ($hash -ne (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash) { throw "Theme mismatch $name" }
+        if ($hash -ne (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash) { throw "Asset mismatch $asset" }
     }
+    foreach ($file in $sources) {
+        $theme=Get-Content -LiteralPath $file.FullName -Raw -Encoding utf8 | ConvertFrom-Json
+        $name=$theme.name
+        if ($file.BaseName -cne $name) { throw "Unexpected public theme $name" }
+        $asset=$catalog.$name
+        if ($asset -cnotmatch '^theme[0-9]+\.soritheme$' -or $expected -contains "assets/$asset") { throw "Invalid catalog mapping $name" }
+        Assert-SoriAsset $asset $file.FullName
+        $expected+="assets/$asset"
+        if ($theme.images.cover) {
+            if (!$official) { Assert-SoriAsset "$asset.png" "$PSScriptRoot/app/build/soriAssets/$profileDir/$asset.png" }
+            $expected+="assets/$asset.png"
+        }
+    }
+    $actual=@($bundle.Entries.FullName | Where-Object { $_ -clike 'assets/*' -and !$_.EndsWith('/') })
+    if (Compare-Object -CaseSensitive $expected $actual) { throw 'Unexpected, missing or duplicate APK assets' }
+    Write-Output "$profileDir - $($expected.Count) assets checked including covers"
     if ($bundle.Entries.FullName -match '(\.(p12|jks|mp3|lrc|key)$|^lib/|/password$)') { throw 'Unexpected payload' }
-    Write-Output "$($assets.Count) source/asset pairs identical. $($apk.Length) bytes. No native ABI restrictions."
+    Write-Output "$($sources.Count) source/asset pairs identical. $($apk.Length) bytes. No native ABI restrictions."
     Get-FileHash -LiteralPath $apk.FullName | Format-List
 } finally { $bundle.Dispose() }

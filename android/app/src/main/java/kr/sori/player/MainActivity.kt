@@ -42,9 +42,26 @@ class MainActivity : Activity(), ServiceConnection {
     var list: ListView? = null
     var scroll: ScrollView? = null
     var visible = listOf<Entry>()
-    var artKey: Song? = null
+    @Volatile var artKey: ArtKey? = null
+    private val layoutRefresh=Runnable { render() }
+    fun refreshLayout() {
+        main.removeCallbacks(layoutRefresh)
+        main.post(layoutRefresh)
+    }
+    private fun night(config:Configuration)=config.uiMode and Configuration.UI_MODE_NIGHT_MASK==Configuration.UI_MODE_NIGHT_YES
     var bitmap: Bitmap? = null
     var words: Words? = null
+    private var embedded:Boolean?=null
+    private var renderedScene:Scene?=null
+    private var retainedScroll:ScrollView?=null
+    private var choiceEntry:String?=null
+    private var showLyrics=false
+    fun selectLyrics(show:Boolean) {
+        choiceEntry=q.current?.id
+        showLyrics=show
+        state.lyrics=show
+        state.index=0;state.offset=0;state.follow=true
+    }
     var lyricsError = false
     var lyricsUpdate: ((Long) -> Unit)? = null
     var progress: ((Long) -> Unit)? = null
@@ -53,6 +70,9 @@ class MainActivity : Activity(), ServiceConnection {
     var ready = false
     private var deferred: (() -> Unit)? = null
     private val incoming=ArrayDeque<AudioRequest>()
+    private val results=ArrayDeque<AudioResult>()
+    private val dialogs=mutableSetOf<Dialog>()
+    private var connection=0
     private var bound = false
     var topInset = 0
     private var resumed = false
@@ -77,6 +97,11 @@ class MainActivity : Activity(), ServiceConnection {
         if (saved != null) state = Scene(Page.valueOf(saved.getString("page")!!),saved.getString("key").orEmpty(),
             saved.getString("query").orEmpty(), saved.getInt("sort"),saved.getInt("filter"),saved.getInt("index"),
             saved.getInt("offset"),saved.getBoolean("search"),saved.getBoolean("lyrics"))
+        if (saved!=null) {
+            choiceEntry=saved.getString("choiceEntry")
+            showLyrics=saved.getBoolean("showLyrics")
+            state.follow=saved.getBoolean("follow",true)
+        }
         if (Build.VERSION.SDK_INT >= 33) onBackInvokedDispatcher.registerOnBackInvokedCallback(
             OnBackInvokedDispatcher.PRIORITY_DEFAULT) { back() }
         if (saved==null) receive(intent)
@@ -107,10 +132,13 @@ class MainActivity : Activity(), ServiceConnection {
         val action=deferred
         deferred=null
         action?.invoke()
+        while (results.isNotEmpty()) importedAudio(results.removeFirst())
         while (incoming.isNotEmpty()) player.imports.offer(incoming.removeFirst())
     }
     private fun importedAudio(result: AudioResult) {
-        if (!ready || !resumed || isFinishing || isDestroyed) { player.toast(result.summary);return }
+        if (!ready || isFinishing || isDestroyed) return
+        if (!resumed) { results.addLast(result);return }
+        if (song?.let { it.id in result.repaired }==true) artKey=null
         if (result.shared && result.added.isNotEmpty()) {
             hideKeyboard()
             preview=null
@@ -120,10 +148,15 @@ class MainActivity : Activity(), ServiceConnection {
                 if (history.size>=40) history.removeFirst()
                 history.addLast(state)
             }
-            state=Scene(Page.LIBRARY,index=vault.songs.size-result.added.size)
+            state=Scene(Page.LIBRARY,index=(vault.songs.size-result.added.size).coerceAtLeast(0))
             render(false)
-        } else if (result.added.isNotEmpty()) render()
-        if (result.failed.isEmpty()) player.toast(result.summary)
+        } else if (result.added.isNotEmpty() || result.restored>0) render()
+        if (result.needCopy.isNotEmpty()) {
+            val failures=if (result.failed.isEmpty()) "" else "\n\n읽기 실패\n"+result.failed.take(12).joinToString("\n")
+            prompt(result.summary,"기존 곡의 권한을 유지하면서 새 파일 ${result.needCopy.size}개에 계속 접근할 수 없습니다. Sori에 사본을 저장할까요? 원본은 그대로 두며 기기 저장 공간을 사용합니다.$failures","사본 저장") {
+                player.imports.offer(AudioRequest(result.needCopy,false,false,true))
+            }
+        } else if (result.failed.isEmpty()) player.toast(result.summary)
         else prompt(result.summary,result.failed.take(12).joinToString("\n")) {}
     }
     override fun onSaveInstanceState(out: Bundle) {
@@ -143,25 +176,45 @@ class MainActivity : Activity(), ServiceConnection {
         out.putInt("offset",state.offset)
         out.putBoolean("search",state.search)
         out.putBoolean("lyrics",state.lyrics)
+        out.putString("choiceEntry",choiceEntry)
+        out.putBoolean("showLyrics",showLyrics)
+        out.putBoolean("follow",state.follow)
         super.onSaveInstanceState(out)
     }
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        screen.post { render() }
+        if (::player.isInitialized && player.hasVault) vault.screenNight=night(newConfig)
+        if (ready) {
+            if (vault.active==DARK || vault.active==LIGHT) skin=Skin(vault.active==DARK)
+            if (preview?.name in listOf(DARK,LIGHT)) preview=Skin(vault.baseName==DARK)
+        }
+        refreshLayout()
     }
     override fun onServiceConnected(name: ComponentName, binder: IBinder) {
+        val generation=++connection
         player = (binder as Playback.Local).service
+        val connected=player
+        connected.whenReady { ok ->
+            if (!bound || isDestroyed || generation!=connection || connected!==player) return@whenReady
+            if (ok) openPlayer(connected) else finish()
+        }
+    }
+    private fun openPlayer(connected:Playback) {
+        val generation=connection
+        val store=connected.vault
+        store.screenNight=night(resources.configuration)
         if (vault.warning.isNotEmpty()) player.toast(vault.warning)
         val nameOfTheme = vault.active
         jobs.execute {
-            val loaded = runCatching { vault.load(nameOfTheme) }.getOrNull()
-            val thumbs=vault.catalog.keys().asSequence().mapNotNull { key ->
-                val filename=vault.catalog.getString(key)+".png"
+            val loaded = runCatching { store.load(nameOfTheme) }.getOrNull()
+            val thumbs=store.catalog.keys().asSequence().mapNotNull { key ->
+                val filename=store.catalog.getString(key)+".png"
                 runCatching { assets.open(filename).use { BitmapFactory.decodeStream(it) } }.getOrNull()?.let { key to it }
             }.toMap()
             ui {
+                if (generation!=connection || connected!==player || !bound) return@ui
                 themeCovers=thumbs
-                skin = loaded ?: Skin(true)
+                skin = if (store.active==DARK || store.active==LIGHT) Skin(store.active==DARK) else loaded ?: Skin(true)
                 if (loaded == null) player.toast("테마를 읽지 못해 기본 화면으로 열었습니다.")
                 ready = true
                 player.change = ::onPlayback
@@ -171,7 +224,28 @@ class MainActivity : Activity(), ServiceConnection {
             }
         }
     }
-    override fun onServiceDisconnected(name: ComponentName) { ready = false }
+    override fun onServiceDisconnected(name: ComponentName) {
+        connection++
+        ready=false
+        waiting=false
+        artKey=null
+        if (::player.isInitialized) {
+            player.whenReady(null)
+            player.change=null
+            player.imports.completed=null
+        }
+        dialogs.toList().forEach { it.dismiss() }
+        ratePopup?.dismiss()
+        screen.removeAllViews()
+        list=null;scroll=null
+        screen.put(label("재생 서비스에 다시 연결하는 중…",16,center=true),MATCH,0,1f)
+    }
+    override fun onBindingDied(name: ComponentName) {
+        onServiceDisconnected(name)
+        if (bound) unbindService(this)
+        bound=bindService(Intent(this,Playback::class.java),this,BIND_AUTO_CREATE)
+        if (!bound) finish()
+    }
     override fun onStart() {
         super.onStart()
         resumed = true
@@ -187,12 +261,16 @@ class MainActivity : Activity(), ServiceConnection {
         super.onStop()
     }
     override fun onDestroy() {
+        connection++
+        dialogs.toList().forEach { it.dismiss() }
         if (::player.isInitialized) {
+            player.whenReady(null)
             player.change = null
             player.imports.completed=null
         }
         main.removeCallbacksAndMessages(null)
         if (bound) unbindService(this)
+        artKey=null
         jobs.shutdown()
         super.onDestroy()
     }
@@ -222,12 +300,13 @@ class MainActivity : Activity(), ServiceConnection {
     private fun onPlayback() {
         if (!ready) return
         val changed = shownId != q.current?.id
+        if (changed) choiceEntry=null
         if (changed && page==Page.NOW) {
-            state.index=0; state.offset=0; state.follow=true
+            state.index=0; state.offset=0; state.follow=true;state.lyrics=false
             render(false)
             return
         }
-        if (changed || page == Page.QUEUE && shownQueue !== q.rows) render()
+        if (changed || page == Page.QUEUE && shownQueue !== q.rows || page==Page.SETTINGS && displayedEqFailure!=player.eqUnavailable) render()
         else {
             if (page == Page.NOW && !state.lyrics && !player.loading) loadArt()
             footer()
@@ -235,21 +314,29 @@ class MainActivity : Activity(), ServiceConnection {
     }
     fun loadArt() {
         val current = song
-        if (current == artKey || current!=null && current.copy(favorite=!current.favorite)==artKey) return
-        artKey = current
+        val key=current?.artKey()
+        if (key==artKey) return
+        artKey=key
         bitmap = null
         words = null
+        embedded=null
         lyricsError = false
         if (current == null) return
+        val docs=player.docs
         jobs.execute {
-            val art = player.docs.cover(current)
+            if (artKey!==key) return@execute
+            val inside=docs.tags(current) { artKey!==key }.lyrics
+            if (artKey!==key) return@execute
+            val art = docs.cover(current)
+            if (artKey!==key) return@execute
             val parsed = if (current.lyrics.isBlank()) null else runCatching {
-                player.docs.lyrics(Uri.parse(current.lyrics),current.cp949)
+                docs.lyrics(Uri.parse(current.lyrics),current.cp949)
             }.getOrNull()
             ui {
-                if (artKey == current) {
+                if (artKey === key && ready) {
                     bitmap = art
-                    words = parsed
+                    words = parsed ?: inside
+                    embedded=inside!=null
                     lyricsError = parsed == null && current.lyrics.isNotEmpty()
                     if (page == Page.NOW) render() else footer()
                 }
@@ -260,7 +347,7 @@ class MainActivity : Activity(), ServiceConnection {
         list?.let {
             if (it.childCount>0) { state.index=it.firstVisiblePosition; state.offset=it.getChildAt(0).top-it.paddingTop }
         }
-        scroll?.let { state.offset=it.scrollY }
+        scroll?.let { if (it.isLaidOut) state.offset=it.scrollY }
     }
     fun go(next: Page,key: String = "",search: Boolean = false) {
         remember()
@@ -283,23 +370,40 @@ class MainActivity : Activity(), ServiceConnection {
             preview != null -> { preview=null; imported=null; render(false) }
             state.selection.isNotEmpty() -> { state.selection.clear(); render() }
             state.search -> { state.search=false; state.query=""; render(false) }
-            page == Page.NOW && state.lyrics -> { state.lyrics=false; state.offset=0; render(false) }
+            page == Page.NOW && state.lyrics -> { selectLyrics(false);render(false) }
             history.isNotEmpty() -> { state=history.removeLast(); render(false) }
             page!=Page.LIBRARY -> { state=Scene(Page.LIBRARY); render(false) }
             else -> finish()
         }
     }
 
+    private var displayedEqFailure=false
     fun render(preserve: Boolean = true) {
+        main.removeCallbacks(layoutRefresh)
         if (!ready || isDestroyed) return
+        displayedEqFailure=player.eqUnavailable
         ratePopup?.dismiss()
         if (preserve) remember()
         shownId = q.current?.id
         shownQueue = q.rows
         loadArt()
+        if (page==Page.NOW) {
+            val manual=showLyrics.takeIf { choiceEntry!=null && choiceEntry==shownId }
+            val show=showLyricPage(manual,embedded,state.lyrics,!song?.lyrics.isNullOrBlank())
+            if (state.lyrics!=show) {
+                state.lyrics=show
+                state.index=0;state.offset=0;state.follow=true
+            }
+        }
+        retainedScroll=scroll?.takeIf { renderedScene===state && preview==null &&
+            page in listOf(Page.SETTINGS,Page.THEMES,Page.BEHAVIOR) }
+        renderedScene=state
         screen.removeAllViews()
         list=null; scroll=null; lyricsUpdate=null; progress=null
-        val lightBar = if (Color.luminance(skin["header"])>.179)
+        val tabs=!compact && page in listOf(Page.LIBRARY,Page.QUEUE,Page.NOW,Page.LISTS)
+        val headerHeight=topInset+dp(if(tabs) 103 else 55)
+        val lightBar = if (skin.resolveHeader(dp(availableWidth),screen.height.takeIf { it>0 } ?: dp(availableHeight),
+                headerHeight,topInset))
             WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS else 0
         val lightNav = if (Color.luminance(navigation.style(skin))>.179)
             WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS else 0
@@ -320,7 +424,12 @@ class MainActivity : Activity(), ServiceConnection {
         content.addView(pageBody,FrameLayout.LayoutParams(MATCH,MATCH))
         footer()
     }
-    fun scrolling(body: View, container: ScrollView = ScrollView(this)): ScrollView = container.also { sc ->
+    fun scrolling(body: View, container: ScrollView = retainedScroll ?: ScrollView(this)): ScrollView = container.also { sc ->
+        if (sc===retainedScroll) {
+            (sc.parent as? ViewGroup)?.removeView(sc)
+            sc.removeAllViews()
+            retainedScroll=null
+        }
         scroll=sc
         sc.isFillViewport=true
         sc.addView(body,FrameLayout.LayoutParams(MATCH,WRAP))
@@ -349,6 +458,8 @@ class MainActivity : Activity(), ServiceConnection {
     }
     fun dialog(body: LinearLayout): Dialog {
         val dialog=Dialog(this)
+        dialogs.add(dialog)
+        dialog.setOnDismissListener { dialogs.remove(dialog) }
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
         val holder=ScrollView(this)
         holder.surface(skin,"dialog",skin["hover"],24)
@@ -443,7 +554,7 @@ fun MainActivity.header(): View {
     }
     if (page !in listOf(Page.SETTINGS,Page.BEHAVIOR,Page.THEMES)) {
         top.put(icon("search","전체 검색",sub,part="icon") { go(Page.LIBRARY,search=true) },48,48)
-        top.put(icon("add","MP3 파일 추가",sub,part="icon") { pick(ADD) },48,48)
+        top.put(icon("add","음원 파일 추가",sub,part="icon") { pick(ADD) },48,48)
         top.put(icon("settings","설정",sub) { go(Page.SETTINGS) },48,48)
     }
     bar.put(top)

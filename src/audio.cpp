@@ -1,5 +1,6 @@
-#include "model.h"
+#include "decoder.h"
 #include "tempo.h"
+#include "effects.h"
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
@@ -12,132 +13,9 @@
 
 namespace sori {
 namespace {
-constexpr auto bad=L"MP3를 디코딩할 수 없습니다.";
+using audio_detail::bad;
+using audio_detail::Decoder;
 constexpr auto noDevice=L"출력 장치를 확인한 뒤 설정에서 장치를 선택하세요.";
-// Media Foundation only sees this seekable read-only stream. It never resolves a path or URL.
-class Stream final : public IStream {
-    std::atomic<ULONG> refs=1;
-    std::shared_ptr<File> file;
-    Id cursor=0;
-    std::mutex guard;
-public:
-    explicit Stream(std::shared_ptr<File> f):file(move(f)){}
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid,void** p) override {
-        if(!p) return E_POINTER;
-        *p=nullptr;
-        if(iid==IID_IUnknown||iid==IID_IStream||iid==IID_ISequentialStream) {
-            *p=static_cast<IStream*>(this); AddRef(); return S_OK;
-        }
-        return E_NOINTERFACE;
-    }
-    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
-    ULONG STDMETHODCALLTYPE Release() override { ULONG n=--refs; if(!n) delete this; return n; }
-    HRESULT STDMETHODCALLTYPE Read(void* p,ULONG cb,ULONG* count) override {
-        std::lock_guard lock(guard);
-        if(count) *count=0;
-        LARGE_INTEGER off{}; off.QuadPart=cursor; DWORD n=0;
-        if(!SetFilePointerEx(file->h,off,nullptr,FILE_BEGIN)||!ReadFile(file->h,p,cb,&n,nullptr)) return STG_E_READFAULT;
-        if(count) *count=n;
-        cursor+=n;
-        return n==cb?S_OK:S_FALSE;
-    }
-    HRESULT STDMETHODCALLTYPE Seek(LARGE_INTEGER off,DWORD from,ULARGE_INTEGER* out) override {
-        std::lock_guard lock(guard);
-        if(from>STREAM_SEEK_END) return STG_E_INVALIDFUNCTION;
-        Id base=from==STREAM_SEEK_SET?0:from==STREAM_SEEK_CUR?cursor:file->size;
-        if(off.QuadPart < -base||off.QuadPart>LLONG_MAX-base) return STG_E_SEEKERROR;
-        cursor=base+off.QuadPart;
-        if(out) out->QuadPart=cursor;
-        return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE Stat(STATSTG* s,DWORD) override {
-        if(!s) return E_POINTER;
-        *s={}; s->type=STGTY_STREAM; s->cbSize.QuadPart=file->size; s->grfMode=STGM_READ;
-        return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE Write(const void*,ULONG,ULONG*) override { return STG_E_ACCESSDENIED; }
-    HRESULT STDMETHODCALLTYPE SetSize(ULARGE_INTEGER) override { return STG_E_ACCESSDENIED; }
-    HRESULT STDMETHODCALLTYPE CopyTo(IStream*,ULARGE_INTEGER,ULARGE_INTEGER*,ULARGE_INTEGER*) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE Commit(DWORD) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE Revert() override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE LockRegion(ULARGE_INTEGER,ULARGE_INTEGER,DWORD) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE UnlockRegion(ULARGE_INTEGER,ULARGE_INTEGER,DWORD) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE Clone(IStream**) override { return E_NOTIMPL; }
-};
-struct Decoder {
-    ComPtr<IMFSourceReader> reader;
-    WAVEFORMATEX format{};
-    Id duration=0, target=0;
-    vector<short> data;
-    size_t used=0;
-    bool end=false;
-    static constexpr DWORD audio=DWORD(MF_SOURCE_READER_FIRST_AUDIO_STREAM);
-    Decoder(const std::shared_ptr<File>& f,Id from) {
-        ComPtr<IStream> stream; stream.Attach(new Stream(f));
-        ComPtr<IMFByteStream> bytes;
-        check(MFCreateMFByteStreamOnStream(stream.Get(),&bytes),bad);
-        ComPtr<IMFAttributes> attrs;
-        if(SUCCEEDED(bytes.As(&attrs))) attrs->SetString(MF_BYTESTREAM_CONTENT_TYPE,L"audio/mpeg");
-        check(MFCreateSourceReaderFromByteStream(bytes.Get(),nullptr,&reader),bad);
-        ComPtr<IMFMediaType> type,native;
-        check(reader->GetNativeMediaType(audio,0,&native),bad);
-        GUID codec{};
-        if(FAILED(native->GetGUID(MF_MT_SUBTYPE,&codec))||codec!=MFAudioFormat_MP3) throw Error{bad};
-        check(MFCreateMediaType(&type),bad);
-        type->SetGUID(MF_MT_MAJOR_TYPE,MFMediaType_Audio);
-        type->SetGUID(MF_MT_SUBTYPE,MFAudioFormat_PCM);
-        check(reader->SetCurrentMediaType(audio,nullptr,type.Get()),bad);
-        ComPtr<IMFMediaType> actual;
-        check(reader->GetCurrentMediaType(audio,&actual),bad);
-        WAVEFORMATEX* wave=nullptr; UINT32 size=0;
-        check(MFCreateWaveFormatExFromMFMediaType(actual.Get(),&wave,&size),bad);
-        format=*wave; CoTaskMemFree(wave);
-        if(format.wBitsPerSample!=16||format.nChannels<1||format.nChannels>2||
-           !format.nSamplesPerSec || format.nBlockAlign!=2*format.nChannels) throw Error{bad};
-        format.wFormatTag=WAVE_FORMAT_PCM; format.cbSize=0;
-        PROPVARIANT v{};
-        if(SUCCEEDED(reader->GetPresentationAttribute(DWORD(MF_SOURCE_READER_MEDIASOURCE),MF_PD_DURATION,&v))) {
-            if(v.vt==VT_UI8) duration=Id(v.uhVal.QuadPart/10000);
-            PropVariantClear(&v);
-        }
-        if(from>0) seek(from);
-    }
-    void seek(Id from) {
-        data.clear(); used=0; end=false;
-        target=from*10000;
-        PROPVARIANT v{};
-        v.vt=VT_I8; v.hVal.QuadPart=max(0LL,target-2000000);
-        check(reader->SetCurrentPosition(GUID_NULL,v),L"이 위치로 이동할 수 없습니다.");
-    }
-    bool refill() {
-        if(used<data.size()) return true;
-        for(int attempt=0;!end&&attempt<8192;++attempt) {
-            DWORD flags=0; LONGLONG stamp=0;
-            ComPtr<IMFSample> sample;
-            check(reader->ReadSample(audio,0,nullptr,&flags,&stamp,&sample),bad);
-            if(flags&(MF_SOURCE_READERF_ERROR|MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED)) throw Error{bad};
-            end=(flags&MF_SOURCE_READERF_ENDOFSTREAM)!=0;
-            if(!sample) continue;
-            ComPtr<IMFMediaBuffer> buf;
-            check(sample->ConvertToContiguousBuffer(&buf),bad);
-            DWORD n=0;
-            check(buf->GetCurrentLength(&n),bad);
-            if(n>8*1024*1024||n%format.nBlockAlign) throw Error{bad};
-            data.resize(n/2); used=0;
-            BYTE* p=nullptr;
-            check(buf->Lock(&p,nullptr,nullptr),bad);
-            if(n) memcpy(data.data(),p,n);
-            buf->Unlock();
-            if(target>0 && stamp<target) {
-                Id skip=(target-stamp)*format.nSamplesPerSec/10000000;
-                used=size_t(min(skip,Id(n/format.nBlockAlign)))*format.nChannels;
-            }
-            if(used<data.size()) { target=0; return true; }
-        }
-        if(!end) throw Error{bad};
-        return false;
-    }
-};
 // End each buffer at B, even when B is inside an MP3 packet. Reuse the
 // unscaled PCM for short segments so wraps need neither I/O nor a new device.
 struct PlaybackSource {
@@ -145,7 +23,7 @@ struct PlaybackSource {
     Segment loop;
     Id from,frames=0,offset=0,cursor=0;
     vector<short> cache;
-    bool cacheable=false,replay=false;
+    bool cacheable=false,replay=false,consumed=false;
     Id frameAt(Id ms) const {
         Id rate=d.format.nSamplesPerSec;
         return ms/1000*rate+ms%1000*rate/1000;
@@ -164,6 +42,14 @@ struct PlaybackSource {
             return true;
         }
         if(cursor<frames&&d.refill()) return true;
+        // If a resumed seek landed beyond the real PCM end, no partial
+        // pass was heard. Try A once, then measure the playable length.
+        if(!consumed&&offset) {
+            cursor=offset=0;
+            d.seek(loop.a);
+            if(!d.refill()) throw Error{bad};
+            return true;
+        }
         // Duration metadata may overestimate the playable tail of a file.
         if(!cursor) throw Error{bad};
         frames=cursor;
@@ -188,7 +74,7 @@ struct PlaybackSource {
         // On resume inside a loop, cache only from the next complete pass.
         if(cacheable&&cache.size()==size_t(cursor)*channels) cache.insert(cache.end(),p,p+n*channels);
         d.used+=n*channels;
-        if(frames) cursor+=n;
+        if(frames) {cursor+=n; consumed=true;}
         return p;
     }
     Id position(Id played) const {
@@ -279,7 +165,8 @@ void Player::run() {
 void Player::render(const Request& r) {
     auto file=std::make_shared<File>(r.song.path);
     if(!file->same(r.song)) throw Error{L"파일이 바뀌었습니다. 곡 메뉴에서 다시 연결하세요."};
-    file->validateMp3();
+    file->validateAudio();
+    auto tag=trackGain(*file);
     Decoder d(file,r.from);
     if(epoch!=r.gen) return;
     PlaybackSource source(d,r.from,r.segment);
@@ -301,7 +188,8 @@ void Player::render(const Request& r) {
     output(client->GetService(IID_PPV_ARGS(&sink)));
     UINT32 capacity=0; output(client->GetBufferSize(&capacity));
     Id written=0;
-    auto channels=d.format.nChannels;
+    Effects fx(d.format.nSamplesPerSec,d.format.nChannels,tag);
+    Id lastPass=0;
     bool started=false;
     ULONGLONG nextDeviceCheck=0;
     struct Stop { IAudioClient* client; ~Stop(){ client->Stop(); client->Reset(); } } stop{client.Get()};
@@ -326,7 +214,21 @@ void Player::render(const Request& r) {
             output(sink->GetBuffer(n,&raw));
             auto out=reinterpret_cast<short*>(raw);
             int level=gain.load();
-            for(UINT32 i=0;i<n*channels;++i) out[i]=short(int(input[i])*level/100);
+            const int mode=effects.load();
+            if(!source.frames||!mode) fx.process(input,out,n,level,mode);
+            else {
+                // Tempo can deliver samples from both sides of a wrap at once.
+                auto pass=[&](UINT32 i){return (source.offset+tempo.mediaFrames(written+i))/source.frames;};
+                for(UINT32 i=0;i<n;) {
+                    Id k=pass(i);
+                    if(k!=lastPass) { fx.reset(); lastPass=k; }
+                    UINT32 j=i+1;
+                    while(j<n&&pass(j)==k) ++j;
+                    auto start=i*d.format.nChannels;
+                    fx.process(input+start,out+start,j-i,level,mode);
+                    i=j;
+                }
+            }
             output(sink->ReleaseBuffer(n,level?0:AUDCLNT_BUFFERFLAGS_SILENT));
             written+=n;
             if(!started) {

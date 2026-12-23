@@ -5,6 +5,7 @@ if (!$env:ANDROID_HOME) { $env:ANDROID_HOME = "$HOME\AppData\Local\Android\Sdk" 
 Push-Location (Join-Path $PSScriptRoot android)
 try {
     $variant = if ($Release) { 'Release' } else { 'Debug' }
+    . "$PSScriptRoot/android/apk-tools.ps1"
     if ($Release -and $env:SORI_SIGNING_DIR) {
         foreach ($name in @('sori.p12','password')) {
             if (!(Test-Path -LiteralPath (Join-Path $env:SORI_SIGNING_DIR $name) -PathType Leaf)) {
@@ -22,21 +23,16 @@ try {
         if ($LASTEXITCODE) { throw 'Key generation failed' }
     }
     $tasks = @(":app:assemble$variant")
-    if ($Check) { $tasks += @(":app:test${variant}UnitTest", ":app:lint$variant") }
+    if ($Check) { $tasks += @(":app:test${variant}UnitTest", ":app:lint$variant", ":app:assembleDebugAndroidTest") }
     if ($Offline) { $tasks += '--offline' }
     & .\gradlew.bat @tasks
     if ($LASTEXITCODE) { throw 'Build failed' }
     $type = $variant.ToLowerInvariant()
     $apk = "app/build/outputs/apk/$type/app-$type.apk"
-    $tools = (Get-ChildItem "$env:ANDROID_HOME/build-tools" -Directory | Sort-Object Name -Descending | Select-Object -First 1).FullName
+    if ($Check) { Assert-SoriTests "app/build/test-results/test${variant}UnitTest" }
+    $tools = Get-SoriBuildTools
     & "$tools/apksigner.bat" verify --verbose $apk
     if ($LASTEXITCODE) { throw 'Invalid APK signature' }
-    $dist = Join-Path $PSScriptRoot 'output/android'
-    New-Item -Type Directory -Force $dist | Out-Null
-    $metadata=Get-Content -LiteralPath "app/build/outputs/apk/$type/output-metadata.json" -Raw | ConvertFrom-Json
-    $version=$metadata.elements[0].versionName
-    if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Unexpected version' }
-    $out = Join-Path $dist "Sori-$version-$type.apk"
-    Copy-Item -LiteralPath $apk -Destination $out
-    Get-FileHash $out | Format-List
+    if ($Release) { & "$PSScriptRoot/android/verify-apk.ps1" -Candidate (Resolve-Path -LiteralPath $apk).Path }
+    Get-FileHash -LiteralPath $apk | Format-List
 } finally { Pop-Location }

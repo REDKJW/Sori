@@ -74,7 +74,7 @@ class NavigationLayout(context: Context) : FrameLayout(context) {
             if (changed) {
                 a.topInset=top
                 a.screen.setPadding(left,0,right,space.bottom)
-                if (a.ready && a.currentFocus !is android.widget.EditText) post { a.render() }
+                if (a.ready && a.currentFocus !is android.widget.EditText) a.refreshLayout()
             }
             WindowInsets.CONSUMED
         }

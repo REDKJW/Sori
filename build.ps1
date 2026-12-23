@@ -1,4 +1,4 @@
-param([switch]$Test)
+param([switch]$Test, [switch]$CoreOnly, [switch]$Stage)
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 try {
@@ -6,11 +6,16 @@ try {
     if ($LASTEXITCODE) { throw "Configuration failed" }
     cmake --build build --config Release -- /m:1 /nr:false
     if ($LASTEXITCODE) { throw "Compilation failed" }
-    if ($Test) {
-        & .\tests\run.ps1
+    if ($Test -or $CoreOnly) {
+        & .\tests\run.ps1 -CoreOnly:$CoreOnly
         if ($LASTEXITCODE) { throw "Tests failed" }
     }
-    New-Item -ItemType Directory -Force -Path output\windows | Out-Null
-    Copy-Item -LiteralPath build\Release\Sori.exe -Destination output\windows\Sori.exe -Force
-    Get-Item output\windows\Sori.exe | Select-Object FullName,Length
+    $exe = 'build\Release\Sori.exe'
+    if ($Stage) {
+        New-Item -ItemType Directory -Force -Path output\windows | Out-Null
+        Copy-Item -LiteralPath $exe -Destination output\windows\Sori.exe -Force
+        Copy-Item -LiteralPath vendor\xiph\NOTICE.txt -Destination output\windows\NOTICE.txt -Force
+        $exe = 'output\windows\Sori.exe'
+    }
+    Get-Item -LiteralPath $exe | Select-Object FullName,Length
 } finally { Pop-Location }

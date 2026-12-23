@@ -144,6 +144,10 @@ void App::revealSetting(int index) {
         v.scroll=clamp(bottom-(settingsBottom()-listY),0.f,limit);
 }
 void App::key(UINT vk,bool shift,bool ctrl) {
+    if(rowDrag) {
+        if(vk==VK_ESCAPE) {cancelRowDrag();return;}
+        if(rowDrag->active) return;
+    }
     if(rateChoice>=0&&!modal) {
         if(vk==VK_ESCAPE||vk==VK_BACK) {setRate(-1);return;}
         if(vk==VK_RETURN||vk==VK_SPACE) {setRate(rateChoice);return;}
@@ -192,7 +196,7 @@ void App::key(UINT vk,bool shift,bool ctrl) {
     }
     if(vk=='L'&&!ctrl&&!shift) {markSegment();return;}
     if(vk==VK_ESCAPE&&segment.a>=0&&v.query.empty()) {clearSegment();return;}
-    if(ctrl&&vk=='O') {import(chooseFiles(hwnd));return;}
+    if(ctrl&&vk=='O') {import(pickFiles());return;}
     if(ctrl&&vk=='F') {
         if(v.page!=Page::Music) go(Page::Music);
         SetFocus(edit);SendMessageW(edit,EM_SETSEL,0,-1);return;
@@ -262,34 +266,113 @@ void App::slide(float x,float y,bool finish) {
     } else if(drag==3||drag==4) {
         float& offset=drag==3?v.scroll:lyricScroll;
         float maximum=drag==3?limit:lyricMax;
+        if(!(maximum>0)||!std::isfinite(maximum)||!std::isfinite(scrollGrab)) {
+            offset=0;scrollGrab=0;return;
+        }
         float thumb=max(24.f,b.h*b.h/(maximum+b.h));
         offset=maximum*clamp((y-b.y-scrollGrab)/max(1.f,b.h-thumb),0.f,1.f);
         if(drag==4) follow=false;
     }
     refresh();
 }
+void App::cancelRowDrag() {
+    if(!rowDrag) return;
+    rowDrag.reset(); pressed=-1; pressedHit={};
+    if(hwnd&&GetCapture()==hwnd) ReleaseCapture();
+    refresh();
+}
+void App::updateRowDrag(bool scroll) {
+    if(!rowDrag) return;
+    auto& d=*rowDrag;
+    if(pressedPage!=v.page||d.list!=v.list||d.playing!=(q.current()?q.rows[q.at].id:0)||
+       q.current()!=pressedSong||rowH<=0) {cancelRowDrag();return;}
+    if(!d.active) {
+        if(std::abs(mouseX-d.x)<5&&std::abs(mouseY-d.y)<5) return;
+        if(v.sort||!v.query.empty()) {
+            cancelRowDrag();note(L"원래 순서로 돌아가고 검색어를 지운 뒤 이동하세요.");return;
+        }
+        d.active=true;
+        d.selected=v.selected.contains(d.row)?v.selected:Ids{d.row};
+        d.original=visible;
+    }
+    d.slot=-1;
+    if(mouseX>=pad&&mouseX<=W-pad&&mouseY>=listY&&mouseY<barY) {
+        if(scroll) {
+            float edge=min(36.f,(barY-listY)/3);
+            int direction=mouseY<listY+edge?-1:mouseY>barY-edge?1:0;
+            v.scroll=clamp(v.scroll+direction*rowH*.52f,0.f,limit);
+        }
+        d.slot=clamp(int((mouseY-listY+v.scroll)/rowH+.5f),0,int(visible.size()));
+    }
+    refresh();
+}
+void App::dropRows(RowDrag d) {
+    if(d.slot<0||d.slot>int(d.original.size())||v.sort||!v.query.empty()||d.original!=visible) return;
+    const bool queue=v.page==Page::Queue;
+    if(!queue&&(v.page!=Page::List||!lib.lists.contains(v.list))) return;
+    const Rows& rows=queue?q.rows:lib.lists.at(v.list).rows;
+    if(rows!=d.original) return;
+    Rows moving,rest;
+    size_t dest=0;
+    for(int i=0;i<int(rows.size());++i) {
+        if(d.selected.contains(rows[i].id)) moving.push_back(rows[i]);
+        else { rest.push_back(rows[i]); if(i<d.slot) ++dest; }
+    }
+    if(moving.empty()||moving.size()!=d.selected.size()) return;
+    rest.insert(rest.begin()+dest,moving.begin(),moving.end());
+    if(rest==rows) return;
+    if(queue) {
+        auto next=q;
+        next.rows=move(rest);
+        next.finishMove(d.playing);
+        if(next.rows==q.rows||!commitQueue(move(next))) return;
+    } else if(!commitPlaylist({v.list,lib.lists.at(v.list).name,move(rest)})) return;
+    v.selected=move(d.selected);v.anchor=d.row;
+    rebuild(); reveal(d.row);
+}
 void App::mouse(UINT msg,float x,float y) {
     if(mouseX!=x||mouseY!=y) {mouseX=x;mouseY=y;hoverSince=GetTickCount64();}
     int k=which(x,y);
     if(backgroundPress&&(std::abs(backgroundPress->x-x)>4||std::abs(backgroundPress->y-y)>4))
         backgroundPress.reset();
+    if(rowDrag&&msg==WM_RBUTTONUP) {cancelRowDrag();return;}
     if(msg==WM_MOUSEMOVE) {
+        if(rowDrag) {updateRowDrag();return;}
         if(drag) slide(x,y,false);
         else refresh();
         return;
     }
     hoverSince=0;
     if(msg==WM_LBUTTONUP) {
+        if(rowDrag) {
+            updateRowDrag();
+            if(!rowDrag) return;
+            auto d=move(*rowDrag); rowDrag.reset();
+            if(d.active) {
+                pressed=-1; pressedHit={};
+                ReleaseCapture(); dropRows(move(d)); refresh(); return;
+            }
+        }
         int down=pressed; pressed=-1;
         auto press=backgroundPress; backgroundPress.reset();
         if(drag) {slide(x,y,true);drag=0;ReleaseCapture();return;}
         ReleaseCapture();
+        k=which(x,y);
         if(press) {
             if(backgroundAt(x,y)&&q.current()==press->song&&q.rows[q.at].id==press->row) {
                 if(sounding()&&prefs.playback.stopOnBlank) stop();
                 else toggle();
             }
-        } else if(k>=0&&k==down) {auto fn=hits[k].fn;if(fn) fn();}
+        } else if(k>=0&&down>=0&&pressedPage==v.page&&pressedSong==q.current()) {
+            // Redraws can change the hit order between press and release.
+            const auto& up=hits[k];
+            if(up.label==pressedHit.label&&up.row==pressedHit.row&&up.target==pressedHit.target&&
+               up.settingRow==pressedHit.settingRow&&up.fn.target_type()==pressedHit.fn.target_type()) {
+                auto fn=up.fn;
+                if(fn) fn();
+            }
+        }
+        pressedHit={};
         return;
     }
     SetFocus(hwnd); focus=-1; refresh();
@@ -308,10 +391,17 @@ void App::mouse(UINT msg,float x,float y) {
     if(msg==WM_LBUTTONDOWN||msg==WM_LBUTTONDBLCLK) {
         SetCapture(hwnd);
         pressed=k; drag=h.drag; dragBox=h.box;
+        pressedHit=h; pressedPage=v.page; pressedSong=q.current();
+        if(h.row&&msg==WM_LBUTTONDOWN&&(v.page==Page::List||v.page==Page::Queue))
+            rowDrag=RowDrag{x,y,h.row,v.list,q.current()?q.rows[q.at].id:0};
         if(drag==2) volumeBefore=prefs.volume;
         if(drag>=3) {
             float total=drag==3?limit:lyricMax;
             float pos=drag==3?v.scroll:lyricScroll;
+            if(!(total>0)||!std::isfinite(total)||!std::isfinite(pos)) {
+                (drag==3?v.scroll:lyricScroll)=0;
+                drag=0; pressed=-1; scrollGrab=0; ReleaseCapture(); return;
+            }
             float thumb=max(24.f,h.box.h*h.box.h/(total+h.box.h));
             scrollGrab=y-h.box.y-(h.box.h-thumb)*pos/total;
             if(scrollGrab<0||scrollGrab>thumb) scrollGrab=thumb/2;

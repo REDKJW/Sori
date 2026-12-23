@@ -122,7 +122,7 @@ void App::header() {
     glyph({W-pad-43,(h-40)/2,43,40},0xe713,L"설정",[this]{go(Page::Settings);},
           p==Page::Settings||p==Page::Themes||p==Page::Playback,21,Part::Settings,&bar);
     fill({0,h-1,W,1},bar.palette.rule);
-    if(!store.writable()) text(L"임시 모드   ·   보관함을 읽지 못했습니다. 변경 사항은 이번 실행에서만 유지됩니다.",
+    if(!store.writable()) text(store.busy()?L"보관함 사용 중   ·   설정에서 다시 열 수 있습니다. 임시 변경 사항은 저장되지 않습니다.":L"임시 모드   ·   보관함을 읽지 못했습니다. 변경 사항은 이번 실행에서만 유지됩니다.",
         {pad,h,W-2*pad,24},13,c.danger,700);
 }
 void App::slider(Box b,float f,int type,Str label,const Theme& ink) {
@@ -193,8 +193,8 @@ void App::controls() {
         glyph({x,y-20,step,40},code,tip,move(fn),active,size,part,&bar);x+=step;
     };
     ctl(Part::Shuffle,0xe8b1,q.shuffled?L"셔플 끄기":L"셔플 켜기",[this]{
-        auto next=lib; next.queue.shuffled=!q.shuffled;next.queue.order();
-        if(commit(move(next),Store::Session)) {if(v.page==Page::Queue) rebuild();note(q.shuffled?L"셔플 켜짐":L"셔플 꺼짐");}
+        auto next=q; next.shuffled=!q.shuffled;next.order();
+        if(commitQueue(move(next))) {if(v.page==Page::Queue) rebuild();note(q.shuffled?L"셔플 켜짐":L"셔플 꺼짐");}
     },q.shuffled);
     ctl(Part::Previous,0xe892,L"이전 곡",[this]{previous();},false,19);
     auto jumpButton=[&](int seconds) {
@@ -239,8 +239,8 @@ void App::controls() {
         x+=rateButton.w;
     }
     ctl(Part::Repeat,q.repeat==2?0xe8ed:0xe8ee,q.repeat==2?L"한 곡 반복":q.repeat?L"전체 반복":L"반복 꺼짐",[this]{
-        auto next=lib; next.queue.repeat=(q.repeat+1)%3;
-        if(commit(move(next),Store::Session)) note(q.repeat==2?L"한 곡 반복":q.repeat?L"전체 반복":L"반복 꺼짐");
+        auto next=q; next.repeat=(q.repeat+1)%3;
+        if(commitQueue(move(next))) note(q.repeat==2?L"한 곡 반복":q.repeat?L"전체 반복":L"반복 꺼짐");
     },q.repeat!=0);
     const bool marked=segment.a>=0,looping=segment.active();
     Box ab{x,y-20,tight?42.f:46.f,40};
@@ -358,7 +358,7 @@ void App::browser() {
         v.query.clear();updateEdit(true);rebuild(true);SetFocus(edit);
     },false,13);
     if(page==Page::Lists) button({W-pad-134,y,134,40},L"새 목록",[this]{listName(0);},1,0xe710);
-    else button({W-pad-134,y,134,40},L"파일 추가",[this]{import(chooseFiles(hwnd));},1,0xe710);
+    else button({W-pad-134,y,134,40},L"파일 추가",[this]{import(pickFiles());},1,0xe710);
     y+=H<535?49:54; x=pad;
     auto chip=[&](float width,Str label,Fn fn,int mode=3) {
         button({x,y,width,33},label,move(fn),mode);x+=width+7;
@@ -371,8 +371,7 @@ void App::browser() {
         chip(95,L"이름 변경",[this]{listName(v.list);});
         chip(92,L"목록 삭제",[this]{
             if(!confirm(L"이 플레이리스트를 삭제할까요?\n보관함과 원본 파일은 유지됩니다.",L"목록 삭제")) return;
-            auto next=lib; next.lists.erase(v.list);
-            if(commit(move(next),Store::Catalog)) go(Page::Lists);
+            if(commitPlaylist({v.list,{},{}},true)) go(Page::Lists);
         });
     } else if(page==Page::Queue) {
         chip(112,L"현재 곡 보기",[this]{if(q.current())reveal(q.rows[q.at].id);});
@@ -405,7 +404,7 @@ void App::browser() {
         else if(page==Page::List) empty(L"아직 곡이 없습니다",L"보관함에서 곡을 선택하고 ‘더보기’에서 이 목록에 추가하세요.",L"보관함 열기",[this]{go(Page::Music);});
         else if(page==Page::Favorites) empty(L"즐겨찾는 곡을 모아 보세요",L"곡 옆의 별을 누르면 여기에 표시됩니다.",L"보관함 열기",[this]{go(Page::Music);});
         else if(page==Page::Queue) empty(L"대기열이 비어 있습니다",L"보관함의 곡을 두 번 누르면 보이는 순서대로 재생됩니다.",L"보관함 열기",[this]{go(Page::Music);});
-        else empty(L"첫 곡을 추가해 보세요",L"내 PC의 MP3 파일을 이 창에 끌어놓거나 직접 선택하세요.",L"MP3 파일 추가",[this]{import(chooseFiles(hwnd));});
+        else empty(L"첫 곡을 추가해 보세요",L"내 PC의 음원 파일을 이 창에 끌어놓거나 직접 선택하세요.",L"음원 파일 추가",[this]{import(pickFiles());});
         return;
     }
     if(rowsPage()) lines();
@@ -424,7 +423,7 @@ void App::browser() {
             icon(0xe76c,{W-pad-46,top,37,rowH},14,c.sub);
             fill({pad,top+rowH-1,b.w,1},c.rule);
             float visibleTop=max(top,listY);
-            hit({pad,visibleTop,b.w,min(top+rowH,barY)-visibleTop},name,[this,id,name]{if(id)go(Page::List,id);else albumPage(name);});
+            hit({pad,visibleTop,b.w,min(top+rowH,barY)-visibleTop},name,[this,id,name]{if(id)go(Page::List,id);else albumPage(name);}).target=id;
         }
         unclip();
     }
@@ -474,15 +473,20 @@ void App::lines() {
         if(linkEnd>linkTop) {
             Box link{alb.x,linkTop,alb.w,linkEnd-linkTop};
             if(link.has(mouseX,mouseY)) fill({link.x,linkEnd-1,link.w,1},c.accent);
-            hit(link,L"앨범 열기  ·  "+t.albumName(),[this,s=t.albumName()]{albumPage(s);});
+            hit(link,L"앨범 열기  ·  "+t.albumName(),[this,s=t.albumName()]{albumPage(s);}).target=r.id;
         }
         if(!t.fav||!picture(Part::Favorite,{star+10,mid-10,20,20}))
             icon(t.fav?0xe735:0xe734,{star,top,41,rowH},18,t.fav?c.primary:c.faint);
         outline(Part::Favorite,{star+3,mid-17,34,34},7);
-        hit({star,lo,41,high-lo},t.fav?L"즐겨찾기 해제":L"즐겨찾기 추가",[this,id=t.id]{favorite(id);});
+        hit({star,lo,41,high-lo},t.fav?L"즐겨찾기 해제":L"즐겨찾기 추가",[this,id=t.id]{favorite(id);}).target=r.id;
         text(t.ms?clockText(t.ms):L"–",{time,top,57,rowH},14,c.sub,400,1);
         icon(0xe712,{dots,top,42,rowH},18,c.sub);
-        hit({dots,lo,43,high-lo},L"곡 메뉴",[this,id=r.id]{menu(id);});
+        hit({dots,lo,43,high-lo},L"곡 메뉴",[this,id=r.id]{menu(id);}).target=r.id;
+    }
+    if(rowDrag&&rowDrag->slot>=0) {
+        float at=clamp(listY+rowDrag->slot*rowH-v.scroll,listY+2,barY-2);
+        fill({pad,at-1.5f,width,3},c.accent,1.5f);
+        circle(pad+3,at,4,c.accent);
     }
     unclip();
 }
